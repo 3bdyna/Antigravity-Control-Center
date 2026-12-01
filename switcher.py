@@ -686,6 +686,12 @@ def restart_antigravity():
     """
     Terminates running Antigravity IDE instances, cleans session locks,
     and launches a fresh Antigravity IDE process with the active account.
+
+    IMPORTANT: Never pass `/T` (tree-kill) to `taskkill /IM Antigravity.exe`.
+    When Control Center is launched from Antigravity's top bar or drag daemon,
+    `AntigravityControlCenter.exe` is inside `Antigravity.exe`'s Windows process
+    tree, so `/T` kills Control Center itself mid-switch before Antigravity
+    can be relaunched.
     """
     candidates = [
         os.path.join(LOCALAPPDATA, "Programs", "antigravity", "Antigravity.exe"),
@@ -700,25 +706,47 @@ def restart_antigravity():
     if not exe_path:
         exe_path = shutil.which("antigravity") or shutil.which("Antigravity.exe")
 
-    # 1. Terminate running Antigravity IDE instances
-    try:
-        flags = 0x08000000 if os.name == 'nt' else 0  # CREATE_NO_WINDOW
-        subprocess.run(["taskkill", "/F", "/IM", "Antigravity.exe", "/T"],
-                       capture_output=True,
-                       creationflags=flags)
-    except Exception:
-        pass
+    flags = 0x08000000 if os.name == 'nt' else 0  # CREATE_NO_WINDOW
 
-    # 2. Wait for OS socket & file cleanup
-    time.sleep(0.6)
+    # 1. Terminate Antigravity IDE & language server processes directly (NO /T tree-kill)
+    for img in ("Antigravity.exe", "language_server_windows_x64.exe", "language_server.exe"):
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/IM", img],
+                capture_output=True,
+                creationflags=flags,
+                timeout=5,
+            )
+        except Exception:
+            pass
+
+    # 2. Wait for Antigravity.exe to fully exit so Electron releases SingletonLock
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        try:
+            chk = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq Antigravity.exe", "/NH"],
+                capture_output=True,
+                text=True,
+                creationflags=flags,
+                timeout=3,
+            )
+            if "Antigravity.exe" not in (chk.stdout or ""):
+                break
+        except Exception:
+            break
+        time.sleep(0.25)
+
+    # Brief settle for OS socket & file cleanup
+    time.sleep(0.35)
 
     # 3. Clean Electron session lock files
     clear_session_cache()
 
     # 4. Spawn fresh instance detached
     if exe_path and os.path.exists(exe_path):
-        flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt' else 0
-        subprocess.Popen([exe_path], creationflags=flags, close_fds=True)
+        launch_flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt' else 0
+        subprocess.Popen([exe_path], creationflags=launch_flags, close_fds=True)
         return True
     return False
 
@@ -729,7 +757,8 @@ def reload_language_server():
     """
     try:
         flags = 0x08000000 if os.name == 'nt' else 0  # CREATE_NO_WINDOW
-        subprocess.run(["taskkill", "/F", "/IM", "language_server.exe"], capture_output=True, creationflags=flags)
+        for img in ("language_server_windows_x64.exe", "language_server.exe"):
+            subprocess.run(["taskkill", "/F", "/IM", img], capture_output=True, creationflags=flags, timeout=5)
         return True
     except Exception:
         return False

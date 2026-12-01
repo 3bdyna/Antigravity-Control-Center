@@ -250,6 +250,14 @@ class TestInstallerAndPrivacyGuardrails(unittest.TestCase):
                 f"Companion script missing from installer [Files]: {script_name}",
             )
 
+    def test_restart_antigravity_never_uses_tree_kill(self):
+        switcher_src = (REPO_ROOT / "switcher.py").read_text(encoding="utf-8")
+        self.assertNotIn(
+            '"/T"',
+            switcher_src,
+            "switcher.py must not use taskkill /T, which kills Control Center when spawned under Antigravity.exe",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
