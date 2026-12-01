@@ -1349,11 +1349,28 @@ async function loadAnalytics() {
       if (label) label.innerText = `Peak: ${fmt(maxVal)} tok`;
 
       const n = timeline.length;
-      // Stride calculation for label decimation to prevent overlapping
+      // Update legend labels to match active grouping (Hourly / Daily / Monthly)
+      const firstPeriod = (timeline[0] && timeline[0].period) || '';
+      const peakLeg = document.getElementById('chart-legend-peak');
+      const baseLeg = document.getElementById('chart-legend-base');
+      if (peakLeg && baseLeg) {
+        if (firstPeriod.includes(':')) {
+          peakLeg.innerText = 'Peak Hour';
+          baseLeg.innerText = 'Hourly Volume';
+        } else if (firstPeriod.length === 7) {
+          peakLeg.innerText = 'Peak Month';
+          baseLeg.innerText = 'Monthly Volume';
+        } else {
+          peakLeg.innerText = 'Peak Day';
+          baseLeg.innerText = 'Daily Volume';
+        }
+      }
+
+      // Stride calculation for label decimation to prevent overlapping (show all when <= 10 bars)
       let stride = 1;
       if (n >= 22) stride = 4;
-      else if (n >= 14) stride = 3;
-      else if (n >= 8) stride = 2;
+      else if (n >= 15) stride = 3;
+      else if (n >= 11) stride = 2;
 
       const maxBarPx = 116;
       const frag = document.createDocumentFragment();
@@ -1380,8 +1397,8 @@ async function loadAnalytics() {
         bar.style.maxWidth = n <= 10 ? '24px' : '14px';
         bar.style.minWidth = '4px';
 
-        // Date label decimation
-        const isLabeled = (idx === 0) || (idx === n - 1) || (idx % stride === 0 && idx < n - 2);
+        // Date label decimation: show every label when stride === 1
+        const isLabeled = (stride === 1) || (idx === 0) || (idx === n - 1) || (idx % stride === 0 && idx < n - 2);
 
         let displayLabel = item.period;
         if (item.period && item.period.length === 10) {
