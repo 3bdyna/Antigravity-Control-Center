@@ -448,6 +448,61 @@ def fetch_quota_summary(email, force_refresh=False):
             elif "Claude" in g_name:
                 summary["claude"] = buckets
 
+        # Fallback: some accounts on newer model rollouts omit the Gemini (or Claude)
+        # group in retrieveUserQuotaSummary; fill missing 5h buckets via retrieveUserQuota.
+        need_gemini_5h = not summary.get("gemini", {}).get("5h")
+        need_claude_5h = not summary.get("claude", {}).get("5h")
+        if need_gemini_5h or need_claude_5h:
+            try:
+                fb_req = urllib.request.Request(
+                    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
+                    data=b"{}",
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "antigravity/2.12.2"
+                    }
+                )
+                with urllib.request.urlopen(fb_req, timeout=3.5) as fb_r:
+                    fb_res = json.loads(fb_r.read().decode("utf-8"))
+
+                g_best = None
+                c_best = None
+                for b in fb_res.get("buckets", []):
+                    mid = (b.get("modelId") or "").lower()
+                    if not mid or mid.startswith("tab_") or "remainingFraction" not in b:
+                        continue
+                    try:
+                        rem = float(b["remainingFraction"]) * 100.0
+                    except (TypeError, ValueError):
+                        continue
+                    rt = b.get("resetTime", "")
+                    if need_gemini_5h and "gemini" in mid:
+                        if g_best is None or rem < g_best[0]:
+                            g_best = (rem, rt)
+                    elif need_claude_5h and ("claude" in mid or "gpt" in mid):
+                        if c_best is None or rem < c_best[0]:
+                            c_best = (rem, rt)
+
+                if g_best is not None:
+                    delta, local_target = parse_reset_delta(g_best[1])
+                    summary.setdefault("gemini", {})["5h"] = {
+                        "remaining": round(g_best[0], 2),
+                        "resetTime": g_best[1],
+                        "resetDelta": delta,
+                        "resetLocalTime": local_target
+                    }
+                if c_best is not None:
+                    delta, local_target = parse_reset_delta(c_best[1])
+                    summary.setdefault("claude", {})["5h"] = {
+                        "remaining": round(c_best[0], 2),
+                        "resetTime": c_best[1],
+                        "resetDelta": delta,
+                        "resetLocalTime": local_target
+                    }
+            except Exception:
+                pass
+
         with _QUOTA_LOCK:
             _QUOTA_CACHE[email] = summary
             _QUOTA_CACHE_TIME[email] = now
@@ -754,8 +809,10 @@ def evaluate_account_recommendations(active_email, accounts, quotas):
         gemini = q.get("gemini", {})
         g5_obj = gemini.get("5h", {})
         gw_obj = gemini.get("weekly", {})
-        g5 = float(g5_obj.get("remaining", 0.0))
-        gw = float(gw_obj.get("remaining", 0.0))
+        has_g5 = isinstance(g5_obj.get("remaining"), (int, float))
+        has_gw = isinstance(gw_obj.get("remaining"), (int, float))
+        g5 = float(g5_obj["remaining"]) if has_g5 else None
+        gw = float(gw_obj["remaining"]) if has_gw else None
         g5_sec = get_seconds_until_reset(g5_obj.get("resetTime", ""))
         gw_sec = get_seconds_until_reset(gw_obj.get("resetTime", ""))
         gw_delta = gw_obj.get("resetDelta", "")
@@ -764,6 +821,8 @@ def evaluate_account_recommendations(active_email, accounts, quotas):
         account_metrics[acc] = {
             "g5": g5,
             "gw": gw,
+            "has_g5": has_g5,
+            "has_gw": has_gw,
             "g5_sec": g5_sec,
             "gw_sec": gw_sec,
             "gw_delta": gw_delta,
@@ -771,9 +830,16 @@ def evaluate_account_recommendations(active_email, accounts, quotas):
             "valid": True
         }
 
-    # 1. Check if active account is healthy
-    active_m = account_metrics.get(active_email, {"g5": 0.0, "gw": 0.0})
-    active_is_healthy = active_m.get("g5", 0.0) >= 20.0 and active_m.get("gw", 0.0) >= 15.0
+    # 1. Check if active account is healthy (only enforce thresholds on buckets actually reported)
+    active_m = account_metrics.get(active_email, {"g5": None, "gw": None, "has_g5": False, "has_gw": False})
+    if active_m.get("has_g5") and active_m.get("has_gw"):
+        active_is_healthy = active_m["g5"] >= 20.0 and active_m["gw"] >= 15.0
+    elif active_m.get("has_g5"):
+        active_is_healthy = active_m["g5"] >= 20.0
+    elif active_m.get("has_gw"):
+        active_is_healthy = active_m["gw"] >= 15.0
+    else:
+        active_is_healthy = False
 
     best_acc = active_email
     best_fallback = None
@@ -786,11 +852,13 @@ def evaluate_account_recommendations(active_email, accounts, quotas):
         m = account_metrics.get(acc, {})
         if not m.get("valid") or m.get("is_dup"):
             continue
-        if m.get("g5", 0.0) < 20.0:
+        m_g5 = m.get("g5") if m.get("has_g5") else 0.0
+        m_gw = m.get("gw") if m.get("has_gw") else m_g5
+        if m_g5 < 20.0:
             continue  # Not enough 5h cycle capacity
 
         # Standby score: capacity + reset urgency bonus
-        score = (m["g5"] * 0.4) + (m["gw"] * 0.3)
+        score = (m_g5 * 0.4) + (m_gw * 0.3)
         if m["gw_sec"] < 2 * 86400:     # Resets within 2 days
             score += 35.0
         elif m["gw_sec"] < 4 * 86400:   # Resets within 4 days
@@ -828,7 +896,7 @@ def evaluate_account_recommendations(active_email, accounts, quotas):
             badge_color = "blue"
             urgency_str = f"Resets in {m['gw_delta']}" if m.get("gw_delta") else "Optimal Quota"
             reason = f"Best Fallback • {urgency_str}"
-        elif m.get("g5", 100) <= 0.0:
+        elif m.get("has_g5") and m.get("g5", 100.0) <= 0.0:
             status = "cooldown"
             badge_label = "Cooldown"
             badge_color = "amber"
@@ -855,8 +923,10 @@ def score_account(quota_data):
         return -1.0
     gemini = quota_data.get("gemini", {})
     claude = quota_data.get("claude", {})
-    g5 = float(gemini.get("5h", {}).get("remaining", 0.0))
-    gw = float(gemini.get("weekly", {}).get("remaining", 0.0))
+    g5_val = gemini.get("5h", {}).get("remaining")
+    gw_val = gemini.get("weekly", {}).get("remaining")
+    g5 = float(g5_val) if isinstance(g5_val, (int, float)) else 0.0
+    gw = float(gw_val) if isinstance(gw_val, (int, float)) else g5
     c5 = float(claude.get("5h", {}).get("remaining", 0.0))
     cw = float(claude.get("weekly", {}).get("remaining", 0.0))
     if g5 < 10.0:

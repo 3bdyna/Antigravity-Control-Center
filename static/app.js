@@ -128,7 +128,28 @@ let currentState = null;
 
     function renderQuotaRow(label, bucket) {
       const b = bucket || {};
-      const rem = typeof b.remaining === 'number' ? b.remaining : 100.0;
+      const hasRem = typeof b.remaining === 'number';
+      if (!hasRem) {
+        return `
+          <div class="space-y-1">
+            <div class="flex items-center justify-between text-xs leading-none">
+              <span class="swiss-text-secondary font-medium text-[11px] whitespace-nowrap shrink-0">${label}</span>
+              <span class="swiss-text-muted font-bold font-mono text-xs">--</span>
+            </div>
+            <div class="w-full overflow-hidden my-1" style="height: 4px; background-color: var(--bg-well); border-radius: 1px;">
+              <div class="quota-bar-fill h-full" style="width: 0%; background-color: var(--border-strong); border-radius: 1px;"></div>
+            </div>
+            <div class="flex items-center justify-between text-[9.5px] font-mono swiss-text-muted leading-none">
+              <span class="swiss-text-muted flex items-center shrink-0" title="Quota data unavailable from API">
+                <svg class="w-2.5 h-2.5 swiss-text-muted mr-1.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                <span>--</span>
+              </span>
+              <span class="swiss-text-muted font-medium whitespace-nowrap ml-1 text-right truncate">Unavailable</span>
+            </div>
+          </div>
+        `;
+      }
+      const rem = b.remaining;
       const delta = b.resetDelta || 'Ready';
       const localTarget = b.resetLocalTime || '';
 
