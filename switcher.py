@@ -333,6 +333,155 @@ def parse_reset_delta(reset_time_str):
 
 _ANTIGRAVITY_UA_CACHE = ("", 0.0)
 _ANTIGRAVITY_UA_FALLBACK_VERSION = "2.37.0"
+ACCOUNT_META_FILE = os.path.join(SWITCHER_DIR, "account_meta.json")
+_ACCOUNT_META_LOCK = threading.Lock()
+_TIER_CACHE = {}
+_TIER_CACHE_TIME = {}
+_TIER_CACHE_TTL = 6 * 3600.0
+
+
+def normalize_subscription_tier(lca_res):
+    """Normalizes Google loadCodeAssist response into a short badge label & full tier name."""
+    if not isinstance(lca_res, dict):
+        return None
+    paid = lca_res.get("paidTier") if isinstance(lca_res.get("paidTier"), dict) else None
+    cur = lca_res.get("currentTier") if isinstance(lca_res.get("currentTier"), dict) else None
+    g1_raw = lca_res.get("g1Tier") if isinstance(lca_res.get("g1Tier"), str) else ""
+
+    source = paid or cur
+    if not source and not g1_raw:
+        return None
+
+    tier_id = (source.get("id") if source else "") or g1_raw or ""
+    tier_name = (source.get("name") if source else "") or tier_id or ""
+    combined = f"{tier_id} {tier_name} {g1_raw}".lower()
+
+    if "ultra" in combined:
+        label = "ULTRA"
+    elif "pro" in combined:
+        label = "PRO"
+    elif "plus" in combined:
+        label = "PLUS"
+    elif "enterprise" in combined:
+        label = "ENT"
+    elif "standard" in combined:
+        label = "STD"
+    elif "free" in combined or tier_id:
+        label = "FREE"
+    else:
+        return None
+
+    return {
+        "tier_id": tier_id,
+        "tier_label": label,
+        "tier_name": tier_name or label,
+    }
+
+
+def fetch_account_tier(email, access_token, ua, force_refresh=False):
+    """Fetches and caches an account's Google subscription tier via loadCodeAssist."""
+    now = time.time()
+    with _QUOTA_LOCK:
+        cached = _TIER_CACHE.get(email)
+        cached_at = _TIER_CACHE_TIME.get(email, 0.0)
+        if not force_refresh and cached and (now - cached_at) < _TIER_CACHE_TTL:
+            return dict(cached)
+
+    if not access_token:
+        return dict(cached) if cached else None
+
+    try:
+        req = urllib.request.Request(
+            "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+            data=b'{"metadata":{"ideType":"ANTIGRAVITY"}}',
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+                "User-Agent": ua,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=3.5) as r:
+            res = json.loads(r.read().decode("utf-8"))
+        tier = normalize_subscription_tier(res)
+        if tier:
+            with _QUOTA_LOCK:
+                _TIER_CACHE[email] = tier
+                _TIER_CACHE_TIME[email] = now
+            return dict(tier)
+    except Exception:
+        pass
+    return dict(cached) if cached else None
+
+
+def load_account_meta(meta_file=None):
+    """Loads user-defined per-account plan tags and subscription end dates."""
+    target = meta_file or ACCOUNT_META_FILE
+    with _ACCOUNT_META_LOCK:
+        if not os.path.exists(target):
+            return {}
+        try:
+            with open(target, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                return {k: dict(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, dict)}
+        except Exception:
+            pass
+        return {}
+
+
+def update_account_meta(email, custom_plan=None, sub_end_date=None, sub_recurring=None, meta_file=None):
+    """Validates and atomically persists custom plan tag and renewal date for an account."""
+    if not isinstance(email, str) or not email.strip():
+        raise ValueError("Account email is required")
+    clean_email = email.strip()
+
+    clean_plan = ""
+    if custom_plan is not None:
+        clean_plan = str(custom_plan).strip()
+        if len(clean_plan) > 16:
+            raise ValueError("Custom plan tag must be 16 characters or fewer")
+
+    clean_date = ""
+    if sub_end_date is not None:
+        clean_date = str(sub_end_date).strip()
+        if clean_date:
+            try:
+                datetime.strptime(clean_date, "%Y-%m-%d")
+            except ValueError:
+                raise ValueError("Subscription date must use YYYY-MM-DD format")
+
+    clean_recurring = bool(sub_recurring) if sub_recurring is not None else False
+
+    target = meta_file or ACCOUNT_META_FILE
+    ensure_dirs()
+    with _ACCOUNT_META_LOCK:
+        data = {}
+        if os.path.exists(target):
+            try:
+                with open(target, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+                if isinstance(raw, dict):
+                    data = raw
+            except Exception:
+                data = {}
+
+        entry = dict(data.get(clean_email, {})) if isinstance(data.get(clean_email), dict) else {}
+        if custom_plan is not None:
+            entry["custom_plan"] = clean_plan
+        if sub_end_date is not None:
+            entry["sub_end_date"] = clean_date
+        if sub_recurring is not None:
+            entry["sub_recurring"] = clean_recurring
+
+        if not entry.get("custom_plan") and not entry.get("sub_end_date"):
+            data.pop(clean_email, None)
+            result = {}
+        else:
+            data[clean_email] = entry
+            result = dict(entry)
+
+        atomic_write_text(target, json.dumps(data, indent=2))
+        return result
 
 
 class _VS_FIXEDFILEINFO(ctypes.Structure):
@@ -586,6 +735,15 @@ def fetch_quota_summary(email, force_refresh=False):
                     }
             except Exception:
                 pass
+
+        tier_info = fetch_account_tier(email, access_token, ua, force_refresh=force_refresh)
+        if not tier_info:
+            with _QUOTA_LOCK:
+                prev = _QUOTA_CACHE.get(email, {})
+                if isinstance(prev, dict) and isinstance(prev.get("tier"), dict):
+                    tier_info = dict(prev["tier"])
+        if tier_info:
+            summary["tier"] = tier_info
 
         with _QUOTA_LOCK:
             _QUOTA_CACHE[email] = summary

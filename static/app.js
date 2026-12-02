@@ -175,8 +175,178 @@ let currentState = null;
       `;
     }
 
-    function renderAccounts() {
+    let editingMetaEmail = null;
+
+    function _escHtml(str) {
+      return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function computeSubDateBadge(subEndDate, subRecurring) {
+      if (!subEndDate || !/^\d{4}-\d{2}-\d{2}$/.test(subEndDate)) return null;
+      const parts = subEndDate.split('-').map(Number);
+      const now = new Date();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      let target = new Date(parts[0], parts[1] - 1, parts[2]);
+      if (isNaN(target.getTime())) return null;
+
+      if (subRecurring && target < today) {
+        const day = parts[2];
+        let y = today.getFullYear();
+        let m = today.getMonth();
+        const daysInMonth = (yr, mo) => new Date(yr, mo + 1, 0).getDate();
+        target = new Date(y, m, Math.min(day, daysInMonth(y, m)));
+        if (target < today) {
+          m += 1;
+          if (m > 11) { m = 0; y += 1; }
+          target = new Date(y, m, Math.min(day, daysInMonth(y, m)));
+        }
+      }
+
+      const diffDays = Math.round((target - today) / 86400000);
+      const monthNames = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      const shortDate = `${monthNames[target.getMonth()]} ${target.getDate()}`;
+      const prefix = subRecurring ? 'Renews' : 'Ends';
+
+      if (diffDays < 0) {
+        return { text: `Expired ${shortDate}`, cls: 'sub-date-expired', title: `Subscription ended on ${subEndDate}` };
+      }
+      if (diffDays === 0) {
+        return { text: `${prefix} today`, cls: 'sub-date-warn', title: `Target date: ${subEndDate}` };
+      }
+      if (diffDays <= 3) {
+        return { text: `${prefix} in ${diffDays}d`, cls: 'sub-date-warn', title: `${prefix} ${shortDate} (${subEndDate})` };
+      }
+      return { text: `${prefix} ${shortDate} · ${diffDays}d`, cls: 'sub-date-normal', title: `${prefix} ${shortDate} (${subEndDate})` };
+    }
+
+    function renderAccountPlanRow(acc, q) {
+      const tier = (q && q.tier) || {};
+      const meta = (q && q.account_meta) || {};
+      const autoLabel = (tier.tier_label || '').toUpperCase();
+      const customPlan = (meta.custom_plan || '').trim();
+      const subEndDate = (meta.sub_end_date || '').trim();
+      const subRecurring = !!meta.sub_recurring;
+
+      let pillText = autoLabel;
+      if (customPlan && autoLabel && customPlan.toUpperCase() !== autoLabel) {
+        pillText = `${autoLabel} · ${customPlan.toUpperCase()}`;
+      } else if (customPlan) {
+        pillText = customPlan.toUpperCase();
+      }
+
+      let pillClass = 'tier-pill tier-free';
+      if (customPlan) {
+        pillClass = 'tier-pill tier-custom';
+      } else if (autoLabel === 'ULTRA') {
+        pillClass = 'tier-pill tier-ultra';
+      } else if (autoLabel === 'PRO' || autoLabel === 'PLUS') {
+        pillClass = 'tier-pill tier-pro';
+      } else if (autoLabel === 'ENT' || autoLabel === 'STD') {
+        pillClass = 'tier-pill tier-pro';
+      }
+
+      const pillHtml = pillText
+        ? `<span class="${pillClass}" title="${_escHtml(tier.tier_name || pillText)}">${_escHtml(pillText)}</span>`
+        : '';
+
+      const dateInfo = computeSubDateBadge(subEndDate, subRecurring);
+      const dateHtml = dateInfo
+        ? `<span class="sub-date-badge ${dateInfo.cls}" title="${_escHtml(dateInfo.title)}">${_escHtml(dateInfo.text)}</span>`
+        : '';
+
+      const editTitle = (customPlan || subEndDate) ? 'Edit plan tag & end date' : 'Add custom tag (e.g. Jio) or end date';
+      const editBtnLabel = (customPlan || subEndDate) ? '' : '<span class="ml-1">Tag / Date</span>';
+      const isEditing = editingMetaEmail === acc;
+
+      let editorHtml = '';
+      if (isEditing) {
+        editorHtml = `
+          <div class="sub-meta-editor mt-1.5 p-2 flex flex-col gap-1.5">
+            <div class="flex items-center gap-1.5">
+              <input type="text" id="meta-plan-input" maxlength="16" placeholder="Tag (e.g. Jio, Ultra)" value="${_escHtml(customPlan)}" class="sub-meta-input flex-1" />
+              <input type="date" id="meta-date-input" value="${_escHtml(subEndDate)}" class="sub-meta-input w-[124px]" />
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <label class="flex items-center gap-1.5 text-[10px] font-mono swiss-text-secondary cursor-pointer select-none">
+                <input type="checkbox" id="meta-recurring-input" ${subRecurring ? 'checked' : ''} class="accent-[var(--accent)]" />
+                <span>Monthly renewal</span>
+              </label>
+              <div class="flex items-center gap-1">
+                <button type="button" onclick="cancelEditAccountMeta()" class="swiss-btn h-5 px-2 text-[10px]">Cancel</button>
+                <button type="button" onclick="saveAccountMeta('${_escHtml(acc)}')" class="swiss-btn-accent h-5 px-2 text-[10px] font-semibold">Save</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="pl-8">
+          <div class="flex items-center flex-wrap gap-1.5">
+            ${pillHtml}
+            ${dateHtml}
+            <button type="button" onclick="openEditAccountMeta('${_escHtml(acc)}')" title="${_escHtml(editTitle)}" class="sub-meta-edit-btn inline-flex items-center text-[9.5px] font-mono swiss-text-muted hover:text-[var(--text-primary)]">
+              <svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+              ${editBtnLabel}
+            </button>
+          </div>
+          ${editorHtml}
+        </div>
+      `;
+    }
+
+    function openEditAccountMeta(email) {
+      editingMetaEmail = (editingMetaEmail === email) ? null : email;
+      renderAccounts(true);
+      if (editingMetaEmail) {
+        const inp = document.getElementById('meta-plan-input');
+        if (inp) inp.focus();
+      }
+    }
+
+    function cancelEditAccountMeta() {
+      editingMetaEmail = null;
+      renderAccounts(true);
+    }
+
+    async function saveAccountMeta(email) {
+      const planEl = document.getElementById('meta-plan-input');
+      const dateEl = document.getElementById('meta-date-input');
+      const recEl = document.getElementById('meta-recurring-input');
+      const custom_plan = planEl ? planEl.value.trim() : '';
+      const sub_end_date = dateEl ? dateEl.value.trim() : '';
+      const sub_recurring = recEl ? !!recEl.checked : false;
+
+      try {
+        const res = await fetch('/api/account-meta', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ email, custom_plan, sub_end_date, sub_recurring })
+        });
+        const d = await res.json();
+        if (res.ok && d.ok) {
+          editingMetaEmail = null;
+          if (currentState && currentState.quotas && currentState.quotas[email]) {
+            currentState.quotas[email].account_meta = d.account_meta || {};
+          }
+          renderAccounts(true);
+          showToast('Account plan info saved', 'success', 2200);
+        } else {
+          showToast('Could not save: ' + (d.error || 'Unknown error'), 'error', 3500);
+        }
+      } catch (e) {
+        showToast('Save failed: ' + e.message, 'error', 3500);
+      }
+    }
+
+    function renderAccounts(forceRender = false) {
       if (!currentState) return;
+      if (!forceRender && editingMetaEmail) return;
       const active = currentState.active;
       const accounts = currentState.accounts || [];
       const quotas = currentState.quotas || {};
@@ -272,6 +442,7 @@ let currentState = null;
                 ${deleteBtn}
               </div>
             </div>
+            ${renderAccountPlanRow(acc, q)}
             <div class="flex items-center justify-between text-[10.5px] min-h-[18px]">
               ${badgeHtml}
               <span class="text-[9.5px] font-mono swiss-text-muted truncate max-w-[200px]" title="${reasonText}">${reasonText}</span>

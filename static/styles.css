@@ -981,6 +981,94 @@ span svg + span,
   border-left: 3px solid var(--sage-text);
 }
 
+/* Subscription Tier Pill, Renewal Countdown & Quick-Edit */
+.tier-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  border-radius: 2px;
+  line-height: 1;
+}
+.tier-pro {
+  background-color: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.38);
+  color: #34d399;
+}
+.tier-ultra {
+  background-color: rgba(232, 93, 58, 0.16);
+  border: 1px solid rgba(232, 93, 58, 0.45);
+  color: #ff8a6b;
+}
+.tier-free {
+  background-color: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+.tier-custom {
+  background-color: var(--amber-bg);
+  border: 1px solid var(--amber-border);
+  color: var(--amber-text);
+}
+.sub-date-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  border-radius: 2px;
+  line-height: 1;
+}
+.sub-date-normal {
+  background-color: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+.sub-date-warn {
+  background-color: var(--amber-bg);
+  border: 1px solid var(--amber-border);
+  color: var(--amber-text);
+}
+.sub-date-expired {
+  background-color: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  color: #f87171;
+}
+.sub-meta-edit-btn {
+  padding: 1px 4px;
+  border-radius: 2px;
+  opacity: 0.65;
+  transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+.acc-card:hover .sub-meta-edit-btn,
+.sub-meta-edit-btn:hover {
+  opacity: 1;
+  background-color: var(--bg-well);
+}
+.sub-meta-editor {
+  background-color: var(--bg-well);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+}
+.sub-meta-input {
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 2px;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 3px 6px;
+  outline: none;
+}
+.sub-meta-input:focus {
+  border-color: var(--accent);
+}
+
 .quota-bar-fill {
   transition: width 0.35s ease;
 }

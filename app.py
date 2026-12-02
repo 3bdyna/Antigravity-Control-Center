@@ -60,6 +60,8 @@ from switcher import (
     fetch_all_quotas_parallel,
     fetch_quota_summary,
     get_account_meta_info,
+    load_account_meta,
+    update_account_meta,
     get_account_dir,
     write_cred_blob,
     atomic_write_text,
@@ -1018,6 +1020,10 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             force = qs.get("force", ["1"])[0] == "1"
             accounts = get_saved_accounts()
             quotas = fetch_all_quotas_parallel(accounts, force_refresh=force)
+            user_meta = load_account_meta()
+            for acc in accounts:
+                if acc in quotas and isinstance(quotas[acc], dict):
+                    quotas[acc]["account_meta"] = user_meta.get(acc, {})
             active = get_active_email()
             rec_data = evaluate_account_recommendations(active, accounts, quotas)
             self.send_json({
@@ -1277,6 +1283,26 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             self.send_json({"ok": True, "settings": new_settings})
             return
 
+        if path == "/api/account-meta":
+            email = (post_data.get("email") or "").strip()
+            if not email or email not in get_saved_accounts():
+                self.send_json({"error": "Account not found"}, status_code=404)
+                return
+            try:
+                updated = update_account_meta(
+                    email,
+                    custom_plan=post_data.get("custom_plan"),
+                    sub_end_date=post_data.get("sub_end_date"),
+                    sub_recurring=post_data.get("sub_recurring"),
+                )
+            except ValueError as e:
+                self.send_json({"error": str(e)}, status_code=400)
+                return
+            LocalApiHandler.cached_status = None
+            broadcast_status_event()
+            self.send_json({"ok": True, "account_meta": updated})
+            return
+
         if path == "/api/enroll":
             log_msg("Initiating Google OAuth loopback enrollment...")
             try:
@@ -1466,12 +1492,14 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             quotas = fetch_all_quotas_parallel(accounts, force_refresh=force_refresh)
 
         meta_info = get_account_meta_info(accounts)
+        user_meta = load_account_meta()
         for acc in accounts:
             if acc in quotas and isinstance(quotas[acc], dict):
                 m = meta_info.get(acc, {})
                 quotas[acc]["google_account"] = m.get("google_account", acc)
                 quotas[acc]["is_duplicate"] = m.get("is_duplicate", False)
                 quotas[acc]["duplicate_of"] = m.get("duplicate_of", None)
+                quotas[acc]["account_meta"] = user_meta.get(acc, {})
 
         rec_data = evaluate_account_recommendations(active, accounts, quotas)
         best_acc = rec_data.get("best", active)

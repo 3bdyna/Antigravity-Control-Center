@@ -267,6 +267,59 @@ class TestInstallerAndPrivacyGuardrails(unittest.TestCase):
             f"Quota requests must use antigravity/hub/<ver> User-Agent so Gemini weekly limits are returned (got {ua!r})",
         )
 
+    def test_normalize_subscription_tier(self):
+        import switcher
+        pro = switcher.normalize_subscription_tier({
+            "currentTier": {"id": "free-tier", "name": "Antigravity"},
+            "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+        })
+        self.assertEqual(pro["tier_label"], "PRO")
+        self.assertEqual(pro["tier_name"], "Google AI Pro")
+
+        ultra = switcher.normalize_subscription_tier({
+            "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+        })
+        self.assertEqual(ultra["tier_label"], "ULTRA")
+
+        free = switcher.normalize_subscription_tier({
+            "currentTier": {"id": "free-tier", "name": "Antigravity"},
+        })
+        self.assertEqual(free["tier_label"], "FREE")
+        self.assertIsNone(switcher.normalize_subscription_tier({}))
+
+    def test_account_meta_atomic_persistence_and_validation(self):
+        import switcher
+        with tempfile.TemporaryDirectory() as tmpdir:
+            meta_file = str(Path(tmpdir) / "account_meta.json")
+            saved = switcher.update_account_meta(
+                "user@example.com",
+                custom_plan="Jio",
+                sub_end_date="2026-12-31",
+                sub_recurring=True,
+                meta_file=meta_file,
+            )
+            self.assertEqual(saved["custom_plan"], "Jio")
+            self.assertEqual(saved["sub_end_date"], "2026-12-31")
+            self.assertTrue(saved["sub_recurring"])
+
+            loaded = switcher.load_account_meta(meta_file=meta_file)
+            self.assertEqual(loaded["user@example.com"]["custom_plan"], "Jio")
+
+            with self.assertRaises(ValueError):
+                switcher.update_account_meta("user@example.com", sub_end_date="31-12-2026", meta_file=meta_file)
+            with self.assertRaises(ValueError):
+                switcher.update_account_meta("user@example.com", custom_plan="x" * 25, meta_file=meta_file)
+
+            cleared = switcher.update_account_meta(
+                "user@example.com",
+                custom_plan="",
+                sub_end_date="",
+                sub_recurring=False,
+                meta_file=meta_file,
+            )
+            self.assertEqual(cleared, {})
+            self.assertEqual(switcher.load_account_meta(meta_file=meta_file), {})
+
 
 if __name__ == "__main__":
     unittest.main()
