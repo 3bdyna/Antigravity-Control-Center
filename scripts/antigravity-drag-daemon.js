@@ -63,7 +63,7 @@ const COMBINED_SCRIPT = `
 
 // --- Antigravity Active Account Quota Top-Bar Indicator ---
 (function initAntigravityQuotaIndicator() {
-    const UI_VERSION = 'ag-swiss-ui-v4';
+    const UI_VERSION = 'ag-swiss-ui-v5';
     const existingPill = document.getElementById('ag-quota-pill');
     if (existingPill && existingPill.dataset.uiVersion === UI_VERSION) return;
     window.__agQuotaIndicatorRunning = true;
@@ -153,8 +153,17 @@ const COMBINED_SCRIPT = `
             }
 
             #ag-quota-pill {
-                max-width: calc(100vw - 410px);
-                transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+                white-space: nowrap !important;
+                flex-wrap: nowrap !important;
+                overflow: hidden !important;
+                transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+            }
+            #ag-quota-pill > *,
+            #ag-quota-pill span,
+            #ag-quota-pill div,
+            #ag-quota-pill button {
+                white-space: nowrap !important;
+                flex-shrink: 0;
             }
             .ag-badge-5h {
                 display: inline-flex;
@@ -205,20 +214,174 @@ const COMBINED_SCRIPT = `
             #ag-btn-control-center:hover svg {
                 color: #e55333;
             }
-            @media (max-width: 900px) {
-                .ag-badge-wk { display: none !important; }
+            /* Progressive Responsive Tiers (driven by real titlebar free-space measurement) */
+            #ag-quota-pill[data-ag-tier="no-wk"] .ag-badge-wk {
+                display: none !important;
             }
-            @media (max-width: 740px) {
-                .ag-btn-text { display: none !important; }
-                .ag-acct-text { max-width: 64px !important; }
+            #ag-quota-pill[data-ag-tier="compact-btn"] {
+                gap: 6px !important;
+                padding: 0 4px 0 7px !important;
             }
-            @media (max-width: 600px) {
-                .ag-acct-text { display: none !important; }
-                #ag-quota-pill {
-                    gap: 5px !important;
-                }
+            #ag-quota-pill[data-ag-tier="compact-btn"] .ag-badge-wk,
+            #ag-quota-pill[data-ag-tier="compact-btn"] .ag-btn-text {
+                display: none !important;
+            }
+            #ag-quota-pill[data-ag-tier="compact-btn"] .ag-acct-text {
+                max-width: 68px !important;
+            }
+            #ag-quota-pill[data-ag-tier="compact-btn"] #ag-btn-control-center {
+                padding: 0 5px !important;
+            }
+            #ag-quota-pill[data-ag-tier="no-acct"] {
+                gap: 6px !important;
+                padding: 0 4px 0 7px !important;
+            }
+            #ag-quota-pill[data-ag-tier="no-acct"] .ag-badge-wk,
+            #ag-quota-pill[data-ag-tier="no-acct"] .ag-btn-text,
+            #ag-quota-pill[data-ag-tier="no-acct"] .ag-acct-text,
+            #ag-quota-pill[data-ag-tier="no-acct"] .ag-sep-acct {
+                display: none !important;
+            }
+            #ag-quota-pill[data-ag-tier="no-acct"] #ag-btn-control-center {
+                padding: 0 5px !important;
+            }
+            #ag-quota-pill[data-ag-tier="minimal"] {
+                gap: 5px !important;
+                padding: 0 4px 0 6px !important;
+            }
+            #ag-quota-pill[data-ag-tier="minimal"] .ag-badge-wk,
+            #ag-quota-pill[data-ag-tier="minimal"] .ag-btn-text,
+            #ag-quota-pill[data-ag-tier="minimal"] .ag-acct-text,
+            #ag-quota-pill[data-ag-tier="minimal"] .ag-sep-acct,
+            #ag-quota-pill[data-ag-tier="minimal"] .ag-delta-5h {
+                display: none !important;
+            }
+            #ag-quota-pill[data-ag-tier="minimal"] .ag-seg {
+                gap: 3px !important;
+            }
+            #ag-quota-pill[data-ag-tier="minimal"] #ag-btn-control-center {
+                padding: 0 5px !important;
+            }
+            #ag-quota-pill[data-ag-tier="hidden"] {
+                display: none !important;
             }
         \`;
+    }
+
+    const LAYOUT_TIERS = ['full', 'no-wk', 'compact-btn', 'no-acct', 'minimal'];
+    let renderSeq = 0;
+
+    function getTitlebarBounds() {
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const MARGIN = 12;
+        let leftEdge = 294;
+        let rightEdge = vw - 142;
+
+        try {
+            if (navigator.windowControlsOverlay && navigator.windowControlsOverlay.visible) {
+                const rect = navigator.windowControlsOverlay.getTitlebarAreaRect();
+                if (rect && rect.width > 0) {
+                    rightEdge = Math.min(rightEdge, rect.x + rect.width);
+                }
+            }
+        } catch (_) {}
+
+        try {
+            const pill = document.getElementById('ag-quota-pill');
+            const candidates = document.querySelectorAll(
+                '[role="menuitem"], [role="menubar"] > *, .menubar-menu-button, [class*="@container/titlebar"] button, [class*="@container/titlebar"] [role="button"], [class*="@container/titlebar"] a'
+            );
+            let measuredLeftMax = 0;
+            let measuredRightMin = vw;
+            const leftScanLimit = Math.min(480, vw * 0.6);
+            for (let i = 0; i < candidates.length; i++) {
+                const node = candidates[i];
+                if (pill && (node === pill || pill.contains(node))) continue;
+                const r = node.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0 || r.top < -2 || r.top > 36 || r.bottom > 48) continue;
+                if (r.width > 180) continue;
+                if (r.left < leftScanLimit && r.right < leftScanLimit) {
+                    if (r.right > measuredLeftMax) measuredLeftMax = r.right;
+                }
+                if (r.left > vw - 240 && r.right <= vw + 2) {
+                    if (r.left < measuredRightMin) measuredRightMin = r.left;
+                }
+            }
+            if (measuredLeftMax > 0) {
+                leftEdge = Math.max(leftEdge, measuredLeftMax);
+            }
+            if (measuredRightMin < vw - 10) {
+                rightEdge = Math.min(rightEdge, measuredRightMin);
+            }
+        } catch (_) {}
+
+        const leftBound = Math.ceil(leftEdge + MARGIN);
+        const rightBound = Math.floor(rightEdge - MARGIN);
+        return {
+            vw,
+            leftBound,
+            rightBound,
+            availW: Math.max(0, rightBound - leftBound)
+        };
+    }
+
+    function layoutPill(pill, force) {
+        if (!pill) pill = document.getElementById('ag-quota-pill');
+        if (!pill) return;
+
+        const bounds = getTitlebarBounds();
+        const availW = bounds.availW;
+        const key = bounds.vw + '|' + bounds.leftBound + '|' + bounds.rightBound + '|' + renderSeq;
+        if (!force && pill.dataset.layoutKey === key) return;
+
+        if (availW < 120) {
+            pill.dataset.agTier = 'hidden';
+            pill.dataset.layoutKey = key;
+            return;
+        }
+
+        const prevVis = pill.style.visibility;
+        pill.style.visibility = 'hidden';
+        pill.style.maxWidth = 'none';
+
+        let chosenTier = 'hidden';
+        let chosenWidth = 0;
+        for (let i = 0; i < LAYOUT_TIERS.length; i++) {
+            const tier = LAYOUT_TIERS[i];
+            pill.dataset.agTier = tier;
+            const w = Math.ceil(pill.getBoundingClientRect().width);
+            if (w > 0 && w <= availW) {
+                chosenTier = tier;
+                chosenWidth = w;
+                break;
+            }
+        }
+
+        pill.dataset.agTier = chosenTier;
+        if (chosenTier !== 'hidden') {
+            const idealCenter = bounds.leftBound + (availW / 2);
+            const halfW = chosenWidth / 2;
+            const clampedCenter = Math.max(bounds.leftBound + halfW, Math.min(bounds.rightBound - halfW, idealCenter));
+            pill.style.left = Math.round(clampedCenter) + 'px';
+            pill.style.maxWidth = availW + 'px';
+        }
+        pill.style.visibility = prevVis || '';
+        pill.dataset.layoutKey = key;
+    }
+
+    function bindResizeLayout() {
+        if (window.__agResizeListener) {
+            window.removeEventListener('resize', window.__agResizeListener);
+        }
+        let rafId = 0;
+        window.__agResizeListener = () => {
+            if (rafId) return;
+            rafId = requestAnimationFrame(() => {
+                rafId = 0;
+                layoutPill(null, false);
+            });
+        };
+        window.addEventListener('resize', window.__agResizeListener);
     }
 
     function ensurePillElement() {
@@ -226,6 +389,7 @@ const COMBINED_SCRIPT = `
         let el = document.getElementById('ag-quota-pill');
         if (!document.body) return null;
         if (el && document.body.contains(el) && el.dataset.uiVersion === UI_VERSION) {
+            layoutPill(el, false);
             return el;
         }
 
@@ -238,13 +402,16 @@ const COMBINED_SCRIPT = `
             el.style.cssText = [
                 'position: fixed',
                 'top: 5px',
-                'left: calc(50vw + 59px)',
+                'left: calc(50vw + 76px)',
                 'transform: translateX(-50%)',
                 'height: 22px',
                 'z-index: 99999',
                 'user-select: none',
                 'display: inline-flex',
                 'align-items: center',
+                'flex-wrap: nowrap',
+                'white-space: nowrap',
+                'overflow: hidden',
                 'gap: 8px',
                 'padding: 0 4px 0 8px',
                 'border-radius: 5px',
@@ -255,11 +422,12 @@ const COMBINED_SCRIPT = `
                 'font-size: 11px',
                 'line-height: 1',
                 'cursor: pointer',
-                'transition: transform 0.15s ease, background 0.15s ease, border-color 0.15s ease',
+                'transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease',
                 'box-sizing: border-box',
                 'pointer-events: auto'
             ].join(';') + ';';
             el.dataset.uiVersion = UI_VERSION;
+            delete el.dataset.layoutKey;
         }
 
         if (!el.dataset.listenersBound) {
@@ -282,6 +450,7 @@ const COMBINED_SCRIPT = `
         if (!document.body.contains(el)) {
             document.body.appendChild(el);
         }
+        layoutPill(el, false);
         return el;
     }
 
@@ -336,12 +505,14 @@ const COMBINED_SCRIPT = `
                 pill.dataset.renderedUiVersion = UI_VERSION;
                 pill.innerHTML = [
                     '<span style="width:5px;height:5px;border-radius:50%;background:#d9a043;flex-shrink:0;display:inline-block;"></span>',
-                    '<span style="color:#a8a59c;font-size:10.5px;font-weight:400;">Syncing</span>',
-                    '<span style="width:1px;height:10px;background:rgba(255,255,255,0.10);"></span>',
+                    '<span class="ag-acct-text" style="color:#a8a59c;font-size:10.5px;font-weight:400;">Syncing</span>',
+                    '<span class="ag-sep ag-sep-acct" style="width:1px;height:10px;background:rgba(255,255,255,0.10);flex-shrink:0;"></span>',
                     controlBtnHtml
                 ].join('');
+                renderSeq++;
                 pill.title = 'Antigravity Quota: Waiting for switchboard status...\\nClick [Control] to open Control Center';
                 attachButtonHandler();
+                layoutPill(pill, true);
                 return;
             }
 
@@ -402,20 +573,20 @@ const COMBINED_SCRIPT = `
 
             pill.dataset.hasRendered = 'true';
             pill.dataset.renderedUiVersion = UI_VERSION;
-            pill.innerHTML = [
+            const nextHtml = [
                 // Account Badge
-                '<span style="display:inline-flex;align-items:center;gap:5px;">',
+                '<span class="ag-acct-wrap" style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">',
                 '  <span style="width:5px;height:5px;border-radius:50%;background:#52c47e;flex-shrink:0;display:inline-block;"></span>',
                 '  <span class="ag-acct-text" style="max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:inline-block;vertical-align:middle;color:#d6d3cb;font-weight:400;">' + shortName + '</span>',
                 '</span>',
-                '<span style="width:1px;height:10px;background:rgba(255,255,255,0.10);"></span>',
+                '<span class="ag-sep ag-sep-acct" style="width:1px;height:10px;background:rgba(255,255,255,0.10);flex-shrink:0;"></span>',
 
                 // Gemini Segment
-                '<div style="display:inline-flex;align-items:center;gap:5px;">',
+                '<div class="ag-seg" style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">',
                 '  <span style="font-family:&quot;IBM Plex Mono&quot;,&quot;Cascadia Mono&quot;,Consolas,monospace;font-size:10.5px;font-weight:600;color:#a8a59c;">G</span>',
                 '  <span class="ag-badge-5h" title="Gemini 5h cycle remaining">',
                 '    <span style="font-weight:600;color:' + gColor + ';font-size:11px;">' + gVal + '</span>',
-                '    <span style="color:#b8b4aa;font-size:10.5px;font-weight:400;">' + (gemini5hDelta || '--') + '</span>',
+                '    <span class="ag-delta-5h" style="color:#b8b4aa;font-size:10.5px;font-weight:400;">' + (gemini5hDelta || '--') + '</span>',
                 '  </span>',
                 '  <span class="ag-badge-wk" title="Gemini Weekly quota remaining">',
                 '    <span style="color:#9c988e;font-size:10px;font-weight:600;">W</span>',
@@ -423,14 +594,14 @@ const COMBINED_SCRIPT = `
                 '    <span style="color:#b8b4aa;font-size:10.5px;font-weight:400;">' + (geminiWeeklyDelta || '--') + '</span>',
                 '  </span>',
                 '</div>',
-                '<span style="width:1px;height:10px;background:rgba(255,255,255,0.10);"></span>',
+                '<span class="ag-sep" style="width:1px;height:10px;background:rgba(255,255,255,0.10);flex-shrink:0;"></span>',
 
                 // Claude Segment
-                '<div style="display:inline-flex;align-items:center;gap:5px;">',
+                '<div class="ag-seg" style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">',
                 '  <span style="font-family:&quot;IBM Plex Mono&quot;,&quot;Cascadia Mono&quot;,Consolas,monospace;font-size:10.5px;font-weight:600;color:#a8a59c;">C</span>',
                 '  <span class="ag-badge-5h" title="Claude 5h cycle remaining">',
                 '    <span style="font-weight:600;color:' + cColor + ';font-size:11px;">' + cVal + '</span>',
-                '    <span style="color:#b8b4aa;font-size:10.5px;font-weight:400;">' + (claude5hDelta || '--') + '</span>',
+                '    <span class="ag-delta-5h" style="color:#b8b4aa;font-size:10.5px;font-weight:400;">' + (claude5hDelta || '--') + '</span>',
                 '  </span>',
                 '  <span class="ag-badge-wk" title="Claude Weekly quota remaining">',
                 '    <span style="color:#9c988e;font-size:10px;font-weight:600;">W</span>',
@@ -438,11 +609,17 @@ const COMBINED_SCRIPT = `
                 '    <span style="color:#b8b4aa;font-size:10.5px;font-weight:400;">' + (claudeWeeklyDelta || '--') + '</span>',
                 '  </span>',
                 '</div>',
-                '<span style="width:1px;height:10px;background:rgba(255,255,255,0.10);"></span>',
+                '<span class="ag-sep" style="width:1px;height:10px;background:rgba(255,255,255,0.10);flex-shrink:0;"></span>',
 
                 // Control Center Button
                 controlBtnHtml
             ].join('');
+
+            if (pill.dataset.lastHtml !== nextHtml) {
+                pill.innerHTML = nextHtml;
+                pill.dataset.lastHtml = nextHtml;
+                renderSeq++;
+            }
 
             let tip = 'Active Account: ' + activeAccount + '\\n';
             if (gemini5h !== null) tip += '• Gemini (5h cycle): ' + gemini5h.toFixed(1) + '% (Resets in ' + (gemini5hDelta || 'N/A') + ')\\n';
@@ -453,6 +630,7 @@ const COMBINED_SCRIPT = `
 
             pill.title = tip;
             attachButtonHandler();
+            layoutPill(pill, false);
         } catch (_) {}
         finally {
             isFetching = false;
@@ -472,6 +650,7 @@ const COMBINED_SCRIPT = `
     }
 
     function startMonitor() {
+        bindResizeLayout();
         ensurePillElement();
         updateQuota();
         if (window.__agQuotaInterval) clearInterval(window.__agQuotaInterval);
@@ -610,6 +789,7 @@ function ensureAsarPatched() {
     const hasMarker = buf.includes(Buffer.from('initAntigravityQuotaIndicator')) &&
                       buf.includes(Buffer.from('lastValidStatus')) &&
                       buf.includes(Buffer.from('control-center:ensure-daemon')) &&
+                      buf.includes(Buffer.from('ag-swiss-ui-v5')) &&
                       !buf.includes(Buffer.from("'http://127.0.0.1:28795/'"));
     if (!hasMarker) {
       isPatchingAsar = true;
