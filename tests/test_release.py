@@ -258,6 +258,15 @@ class TestInstallerAndPrivacyGuardrails(unittest.TestCase):
             "switcher.py must not use taskkill /T, which kills Control Center when spawned under Antigravity.exe",
         )
 
+    def test_quota_summary_uses_antigravity_hub_user_agent(self):
+        import switcher
+        ua = switcher.get_antigravity_hub_user_agent()
+        self.assertRegex(
+            ua,
+            r"^antigravity/hub/\d+\.\d+\.\d+\b",
+            f"Quota requests must use antigravity/hub/<ver> User-Agent so Gemini weekly limits are returned (got {ua!r})",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -331,6 +331,89 @@ def parse_reset_delta(reset_time_str):
     except Exception:
         return ("", "")
 
+_ANTIGRAVITY_UA_CACHE = ("", 0.0)
+_ANTIGRAVITY_UA_FALLBACK_VERSION = "2.37.0"
+
+
+class _VS_FIXEDFILEINFO(ctypes.Structure):
+    _fields_ = [
+        ("dwSignature", ctypes.c_uint32),
+        ("dwStrucVersion", ctypes.c_uint32),
+        ("dwFileVersionMS", ctypes.c_uint32),
+        ("dwFileVersionLS", ctypes.c_uint32),
+        ("dwProductVersionMS", ctypes.c_uint32),
+        ("dwProductVersionLS", ctypes.c_uint32),
+        ("dwFileFlagsMask", ctypes.c_uint32),
+        ("dwFileFlags", ctypes.c_uint32),
+        ("dwFileOS", ctypes.c_uint32),
+        ("dwFileType", ctypes.c_uint32),
+        ("dwFileSubtype", ctypes.c_uint32),
+        ("dwFileDateMS", ctypes.c_uint32),
+        ("dwFileDateLS", ctypes.c_uint32),
+    ]
+
+
+def _read_exe_file_version(exe_path):
+    """Reads Major.Minor.Build from a Windows PE file's VS_FIXEDFILEINFO."""
+    try:
+        if not exe_path or not os.path.isfile(exe_path):
+            return None
+        ver_dll = ctypes.windll.version
+        dummy = ctypes.c_uint32(0)
+        size = ver_dll.GetFileVersionInfoSizeW(ctypes.c_wchar_p(exe_path), ctypes.byref(dummy))
+        if not size:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not ver_dll.GetFileVersionInfoW(ctypes.c_wchar_p(exe_path), 0, size, buf):
+            return None
+        lp_buf = ctypes.c_void_p()
+        u_len = ctypes.c_uint(0)
+        if not ver_dll.VerQueryValueW(buf, ctypes.c_wchar_p("\\"), ctypes.byref(lp_buf), ctypes.byref(u_len)):
+            return None
+        if not lp_buf.value or u_len.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+            return None
+        info = _VS_FIXEDFILEINFO.from_address(lp_buf.value)
+        if info.dwSignature != 0xFEEF04BD:
+            return None
+        major = (info.dwFileVersionMS >> 16) & 0xFFFF
+        minor = info.dwFileVersionMS & 0xFFFF
+        build = (info.dwFileVersionLS >> 16) & 0xFFFF
+        if major > 0:
+            return f"{major}.{minor}.{build}"
+    except Exception:
+        pass
+    return None
+
+
+def get_antigravity_hub_user_agent():
+    """Returns Antigravity Hub's User-Agent matching the installed Antigravity.exe version."""
+    global _ANTIGRAVITY_UA_CACHE
+    now = time.time()
+    cached_ua, cached_at = _ANTIGRAVITY_UA_CACHE
+    if cached_ua and (now - cached_at) < 300.0:
+        return cached_ua
+
+    ver = None
+    candidates = [
+        os.path.join(LOCALAPPDATA, "Programs", "Antigravity", "Antigravity.exe"),
+        os.path.join(LOCALAPPDATA, "Programs", "antigravity", "Antigravity.exe"),
+        os.path.join(os.environ.get("ProgramFiles", "C:\\Program Files"), "Antigravity", "Antigravity.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)"), "Antigravity", "Antigravity.exe"),
+    ]
+    for path in candidates:
+        ver = _read_exe_file_version(path)
+        if ver:
+            break
+    if not ver:
+        found = shutil.which("antigravity") or shutil.which("Antigravity.exe")
+        if found:
+            ver = _read_exe_file_version(found)
+
+    ua = f"antigravity/hub/{ver or _ANTIGRAVITY_UA_FALLBACK_VERSION} windows/amd64"
+    _ANTIGRAVITY_UA_CACHE = (ua, now)
+    return ua
+
+
 def fetch_quota_summary(email, force_refresh=False):
     """Fetches real-time quota for a given account email with tiered caching & safety backoff."""
     global _RATE_LIMIT_COOLDOWN
@@ -383,6 +466,7 @@ def fetch_quota_summary(email, force_refresh=False):
     if not access_token:
         return {"error": "Missing access token"}
 
+    ua = get_antigravity_hub_user_agent()
     url = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
     req = urllib.request.Request(
         url,
@@ -390,7 +474,7 @@ def fetch_quota_summary(email, force_refresh=False):
         headers={
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json",
-            "User-Agent": "antigravity/2.12.2"
+            "User-Agent": ua
         }
     )
 
@@ -460,7 +544,7 @@ def fetch_quota_summary(email, force_refresh=False):
                     headers={
                         "Authorization": f"Bearer {access_token}",
                         "Content-Type": "application/json",
-                        "User-Agent": "antigravity/2.12.2"
+                        "User-Agent": ua
                     }
                 )
                 with urllib.request.urlopen(fb_req, timeout=3.5) as fb_r:
