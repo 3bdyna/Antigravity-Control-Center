@@ -350,6 +350,22 @@ def launch_installer(installer_path) -> subprocess.Popen:
     if not resolved.is_file():
         raise FileNotFoundError(f"Verified installer not found: {resolved}")
 
+    # Signal Antigravity top-bar/drag-daemon auto-launchers not to respawn mid-upgrade
+    try:
+        lock_dirs = []
+        if sys.platform == "win32":
+            local_app_data = os.environ.get("LOCALAPPDATA", "")
+            if local_app_data:
+                lock_dirs.append(Path(local_app_data) / "Programs" / "AntigravityControlCenter")
+            if getattr(sys, "frozen", False):
+                lock_dirs.append(Path(sys.executable).resolve().parent)
+        for d in lock_dirs:
+            if d.is_dir():
+                (d / ".updating.lock").write_text("updating", encoding="ascii")
+                break
+    except OSError:
+        pass
+
     cmd = [
         str(resolved),
         "/SILENT",

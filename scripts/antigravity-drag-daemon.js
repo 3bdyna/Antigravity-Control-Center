@@ -732,6 +732,24 @@ async function attachToPage(target) {
   };
 }
 
+function isControlCenterInstallReady(exePath) {
+  try {
+    const dir = path.dirname(exePath);
+    const lockPath = path.join(dir, '.updating.lock');
+    if (fs.existsSync(lockPath)) {
+      const ageMs = Date.now() - fs.statSync(lockPath).mtimeMs;
+      if (ageMs >= 0 && ageMs < 600000) return false;
+    }
+    const internalDir = path.join(dir, '_internal');
+    return fs.existsSync(exePath) &&
+           fs.existsSync(path.join(internalDir, 'base_library.zip')) &&
+           fs.existsSync(path.join(internalDir, '_socket.pyd')) &&
+           fs.existsSync(path.join(internalDir, 'python3.dll'));
+  } catch (_) {
+    return false;
+  }
+}
+
 const DAEMON_BOOT_TS = Date.now();
 let lastDaemonSpawnAttempt = 0;
 async function ensureControlCenterDaemon() {
@@ -755,7 +773,7 @@ async function ensureControlCenterDaemon() {
       path.join(process.env.LOCALAPPDATA || '', 'Programs', 'AntigravityControlCenter', 'v1.2.2', 'AntigravityControlCenter', 'AntigravityControlCenter.exe')
     ];
     for (const exe of exeCandidates) {
-      if (fs.existsSync(exe)) {
+      if (isControlCenterInstallReady(exe)) {
         const child = spawn(exe, ['--daemon'], {
           cwd: path.dirname(exe),
           detached: true,
@@ -790,6 +808,7 @@ function ensureAsarPatched() {
                       buf.includes(Buffer.from('lastValidStatus')) &&
                       buf.includes(Buffer.from('control-center:ensure-daemon')) &&
                       buf.includes(Buffer.from('ag-swiss-ui-v5')) &&
+                      buf.includes(Buffer.from('.updating.lock')) &&
                       !buf.includes(Buffer.from("'http://127.0.0.1:28795/'"));
     if (!hasMarker) {
       isPatchingAsar = true;

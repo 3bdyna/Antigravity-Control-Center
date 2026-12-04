@@ -59,6 +59,32 @@ Filename: "{app}\AntigravityControlCenter.exe"; Description: "{cm:LaunchProgram,
 Filename: "{app}\AntigravityControlCenter.exe"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
 
 [Code]
+var
+  ActiveUpdateLockDir: String;
+
+procedure WriteUpdateLock(const Dir: String);
+var
+  LockPath: String;
+begin
+  if (Dir <> '') and DirExists(Dir) then
+  begin
+    LockPath := AddBackslash(Dir) + '.updating.lock';
+    SaveStringToFile(LockPath, 'updating', False);
+  end;
+end;
+
+procedure ClearUpdateLock(const Dir: String);
+var
+  LockPath: String;
+begin
+  if Dir <> '' then
+  begin
+    LockPath := AddBackslash(Dir) + '.updating.lock';
+    if FileExists(LockPath) then
+      DeleteFile(LockPath);
+  end;
+end;
+
 function HasCommandLineSwitch(const SwitchName: String): Boolean;
 var
   I: Integer;
@@ -83,6 +109,10 @@ function InitializeSetup(): Boolean;
 var
   WaitedMs: Integer;
 begin
+  // Prevent Antigravity top-bar/drag-daemon auto-launchers from respawning the app mid-upgrade
+  ActiveUpdateLockDir := ExpandConstant('{localappdata}\Programs\AntigravityControlCenter');
+  WriteUpdateLock(ActiveUpdateLockDir);
+
   WaitedMs := 0;
   // Wait up to 12 seconds for exiting daemon and UI mutexes to clear during silent upgrades
   while (WaitedMs < 12000) and
@@ -93,4 +123,27 @@ begin
     WaitedMs := WaitedMs + 250;
   end;
   Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  AppDir: String;
+begin
+  if CurStep = ssInstall then
+  begin
+    AppDir := ExpandConstant('{app}');
+    if (ActiveUpdateLockDir <> '') and (CompareText(ActiveUpdateLockDir, AppDir) <> 0) then
+      ClearUpdateLock(ActiveUpdateLockDir);
+    ActiveUpdateLockDir := AppDir;
+    WriteUpdateLock(ActiveUpdateLockDir);
+  end
+  else if CurStep = ssPostInstall then
+  begin
+    ClearUpdateLock(ActiveUpdateLockDir);
+  end;
+end;
+
+procedure DeinitializeSetup();
+begin
+  ClearUpdateLock(ActiveUpdateLockDir);
 end;

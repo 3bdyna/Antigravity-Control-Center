@@ -30,6 +30,7 @@ function isAlreadyPatched() {
                buf.includes(Buffer.from('lastValidStatus')) &&
                buf.includes(Buffer.from('control-center:ensure-daemon')) &&
                buf.includes(Buffer.from('ag-swiss-ui-v5')) &&
+               buf.includes(Buffer.from('.updating.lock')) &&
                !buf.includes(Buffer.from("'http://127.0.0.1:28795/'"));
 
     } catch (e) {
@@ -1106,11 +1107,30 @@ function applyDiskPatch(force = false) {
                 if (target) {
                     const injection = [
                         "// --- Antigravity Control Center Auto-Launch & IPC ---",
+                        "    const isControlCenterInstallReady = (exePath) => {",
+                        "        try {",
+                        "            const fsMod = require('fs');",
+                        "            const pathMod = require('path');",
+                        "            const dir = pathMod.dirname(exePath);",
+                        "            const lockPath = pathMod.join(dir, '.updating.lock');",
+                        "            if (fsMod.existsSync(lockPath)) {",
+                        "                const ageMs = Date.now() - fsMod.statSync(lockPath).mtimeMs;",
+                        "                if (ageMs >= 0 && ageMs < 600000) return false;",
+                        "            }",
+                        "            const internalDir = pathMod.join(dir, '_internal');",
+                        "            return fsMod.existsSync(exePath) &&",
+                        "                   fsMod.existsSync(pathMod.join(internalDir, 'base_library.zip')) &&",
+                        "                   fsMod.existsSync(pathMod.join(internalDir, '_socket.pyd')) &&",
+                        "                   fsMod.existsSync(pathMod.join(internalDir, 'python3.dll'));",
+                        "        } catch (_) {",
+                        "            return false;",
+                        "        }",
+                        "    };",
                         "    const spawnControlCenter = (args = []) => {",
                         "        try {",
                         "            const { spawn } = require('child_process');",
                         "            const exePath = require('path').join(process.env.LOCALAPPDATA || '', 'Programs', 'AntigravityControlCenter', 'AntigravityControlCenter.exe');",
-                        "            if (require('fs').existsSync(exePath)) {",
+                        "            if (isControlCenterInstallReady(exePath)) {",
                         "                spawn(exePath, args, {",
                         "                    cwd: require('path').dirname(exePath),",
                         "                    detached: true,",

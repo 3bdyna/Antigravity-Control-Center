@@ -415,6 +415,27 @@ class TestInstallerAndPrivacyGuardrails(unittest.TestCase):
             )
             self.assertEqual(recs["best"], email)
 
+    def test_update_lock_coordination_across_install_and_launchers(self):
+        iss_text = ISS_PATH.read_text(encoding="utf-8")
+        build_text = (REPO_ROOT / "scripts" / "build_release.ps1").read_text(encoding="utf-8")
+        patcher_text = (REPO_ROOT / "scripts" / "auto_patch_antigravity.js").read_text(encoding="utf-8")
+        drag_text = (REPO_ROOT / "scripts" / "antigravity-drag-daemon.js").read_text(encoding="utf-8")
+        updater_text = (REPO_ROOT / "updater.py").read_text(encoding="utf-8")
+
+        for name, text in (
+            ("AntigravityControlCenter.iss", iss_text),
+            ("build_release.ps1", build_text),
+            ("auto_patch_antigravity.js", patcher_text),
+            ("antigravity-drag-daemon.js", drag_text),
+            ("updater.py", updater_text),
+        ):
+            self.assertIn(".updating.lock", text, f"{name} must participate in .updating.lock update guard")
+
+        self.assertIn("_socket.pyd", patcher_text)
+        self.assertIn("base_library.zip", patcher_text)
+        self.assertIn("_socket.pyd", drag_text)
+        self.assertIn("base_library.zip", drag_text)
+
 
 if __name__ == "__main__":
     unittest.main()

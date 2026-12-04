@@ -16,6 +16,7 @@ Push-Location $RepoRoot
 try {
     $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\AntigravityControlCenter"
     $InstalledExe = Join-Path $InstallDir "AntigravityControlCenter.exe"
+    $UpdateLockFile = Join-Path $InstallDir ".updating.lock"
     $CompanionScripts = @(
         "auto_patch_antigravity.js",
         "antigravity-drag-daemon.js",
@@ -24,7 +25,20 @@ try {
         "start-drag-daemon.vbs"
     )
 
+    function Set-UpdateLock {
+        if (Test-Path $InstallDir) {
+            Set-Content -Path $UpdateLockFile -Value "updating" -Encoding ASCII -Force
+        }
+    }
+
+    function Clear-UpdateLock {
+        if (Test-Path $UpdateLockFile) {
+            Remove-Item -Path $UpdateLockFile -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     function Stop-InstalledApp {
+        Set-UpdateLock
         try {
             Invoke-RestMethod -Uri "http://127.0.0.1:28795/api/daemon/quit" -Method Post -TimeoutSec 2 -ErrorAction SilentlyContinue | Out-Null
             Start-Sleep -Seconds 2
@@ -33,7 +47,7 @@ try {
             # Ignore if daemon is not running
         }
 
-        $RunningProcs = Get-Process -Name "AntigravityControlCenter" -ErrorAction SilentlyContinue
+        $RunningProcs = Get-Process -Name "AntigravityControlCenter","QtWebEngineProcess" -ErrorAction SilentlyContinue
         if ($RunningProcs) {
             Write-Host "[Release] Stopping remaining AntigravityControlCenter.exe processes..." -ForegroundColor Yellow
             $RunningProcs | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -180,12 +194,13 @@ try {
         Write-Host "[Release] Mirror-syncing PyInstaller bundle to $InstallDir (skipping Inno Setup)..." -ForegroundColor Cyan
         Stop-InstalledApp
 
-        robocopy $DistAppDir $InstallDir /MIR /R:2 /W:1 /NP /XF unins* | Out-Host
+        robocopy $DistAppDir $InstallDir /MIR /R:2 /W:1 /NP /XF unins* .updating.lock | Out-Host
         if ($LASTEXITCODE -ge 8) {
             throw "robocopy bundle mirror failed with exit code $LASTEXITCODE"
         }
 
         Sync-CompanionScripts
+        Clear-UpdateLock
         Start-InstalledAppDetached
         Write-Host "[Release] Local mirror sync complete; app relaunched." -ForegroundColor Green
         return
@@ -269,10 +284,12 @@ try {
             throw "Local installer exited with code $($Proc.ExitCode)"
         }
 
+        Clear-UpdateLock
         Start-InstalledAppDetached
         Write-Host "[Release] Local installed app updated and relaunched successfully." -ForegroundColor Green
     }
 }
 finally {
+    Clear-UpdateLock
     Pop-Location
 }
