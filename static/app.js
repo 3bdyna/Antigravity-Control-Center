@@ -126,6 +126,10 @@ let currentState = null;
       }
     }
 
+    function hasQuotaBucket(bucket) {
+      return !!(bucket && typeof bucket.remaining === 'number' && !Number.isNaN(bucket.remaining));
+    }
+
     function renderQuotaRow(label, bucket) {
       const b = bucket || {};
       const hasRem = typeof b.remaining === 'number';
@@ -171,6 +175,27 @@ let currentState = null;
               ${localTarget || 'Immediate'}
             </span>
           </div>
+        </div>
+      `;
+    }
+
+    function renderQuotaGroup(title, dotColor, groupData, extraClass = '') {
+      const g = groupData || {};
+      const rows = [];
+      if (hasQuotaBucket(g['5h'])) {
+        rows.push(renderQuotaRow('5h Cycle', g['5h']));
+      }
+      if (hasQuotaBucket(g['weekly'])) {
+        rows.push(renderQuotaRow('Weekly', g['weekly']));
+      }
+      if (!rows.length) return '';
+      return `
+        <div class="space-y-2 ${extraClass}">
+          <div class="flex items-center swiss-micro-label">
+            <span class="status-dot w-1.5 h-1.5 mr-1.5 inline-block shrink-0" style="background-color: ${dotColor}; border-radius: 1px;" aria-hidden="true"></span>
+            <span>${title}</span>
+          </div>
+          ${rows.join('')}
         </div>
       `;
     }
@@ -368,7 +393,7 @@ let currentState = null;
         const rec = recommendations[acc] || {};
 
         const card = document.createElement('div');
-        card.className = `${isActive ? 'acc-card acc-card-active' : 'acc-card'} p-4 flex flex-col justify-between min-h-[224px]`;
+        card.className = `${isActive ? 'acc-card acc-card-active' : 'acc-card'} p-4 flex flex-col min-h-[224px]`;
 
         let badgeHtml = '';
         const badgeLabel = rec.badge_label || (isActive ? 'Active' : (acc === best ? 'Recommended' : 'Standby'));
@@ -425,6 +450,33 @@ let currentState = null;
           `;
         }
 
+        const hasGemini = hasQuotaBucket(gemini['5h']) || hasQuotaBucket(gemini['weekly']);
+        const hasClaude = hasQuotaBucket(claude['5h']) || hasQuotaBucket(claude['weekly']);
+        let limitsHtml = '';
+        if (hasGemini && hasClaude) {
+          limitsHtml = `
+            <div class="grid grid-cols-2 gap-3 pt-2 flex-1 divide-x divide-hairline">
+              ${renderQuotaGroup('Gemini', 'var(--accent)', gemini)}
+              ${renderQuotaGroup('Claude &amp; GPT', 'var(--chart-day)', claude, 'pl-3')}
+            </div>
+          `;
+        } else if (hasGemini || hasClaude) {
+          limitsHtml = `
+            <div class="grid grid-cols-1 pt-2 flex-1">
+              ${hasGemini
+                ? renderQuotaGroup('Gemini', 'var(--accent)', gemini)
+                : renderQuotaGroup('Claude &amp; GPT', 'var(--chart-day)', claude)}
+            </div>
+          `;
+        } else {
+          const errMsg = q.error ? _escHtml(q.error) : 'Quota data unavailable';
+          limitsHtml = `
+            <div class="pt-2 flex-1 flex items-center justify-center">
+              <div class="text-[10.5px] font-mono swiss-text-muted text-center px-2 py-2">${errMsg}</div>
+            </div>
+          `;
+        }
+
         card.innerHTML = `
           <div class="border-b border-hairline pb-2.5 space-y-1.5">
             <div class="flex items-center justify-between gap-2">
@@ -450,26 +502,7 @@ let currentState = null;
             ${dupWarning}
           </div>
 
-          <!-- 2-Column Limits Grid -->
-          <div class="grid grid-cols-2 gap-3 pt-2 divide-x divide-hairline">
-            <div class="space-y-2">
-              <div class="flex items-center swiss-micro-label">
-                <span class="status-dot w-1.5 h-1.5 mr-1.5 inline-block shrink-0" style="background-color: var(--accent); border-radius: 1px;" aria-hidden="true"></span>
-                <span>Gemini</span>
-              </div>
-              ${renderQuotaRow('5h Cycle', gemini['5h'])}
-              ${renderQuotaRow('Weekly', gemini['weekly'])}
-            </div>
-
-            <div class="space-y-2 pl-3">
-              <div class="flex items-center swiss-micro-label">
-                <span class="status-dot w-1.5 h-1.5 mr-1.5 inline-block shrink-0" style="background-color: var(--chart-day); border-radius: 1px;" aria-hidden="true"></span>
-                <span>Claude &amp; GPT</span>
-              </div>
-              ${renderQuotaRow('5h Cycle', claude['5h'])}
-              ${renderQuotaRow('Weekly', claude['weekly'])}
-            </div>
-          </div>
+          ${limitsHtml}
         `;
         grid.appendChild(card);
       });
