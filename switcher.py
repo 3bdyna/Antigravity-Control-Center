@@ -336,6 +336,7 @@ _ANTIGRAVITY_UA_FALLBACK_VERSION = "2.37.0"
 ACCOUNT_META_FILE = os.path.join(SWITCHER_DIR, "account_meta.json")
 _ACCOUNT_META_LOCK = threading.Lock()
 _TIER_CACHE = {}
+_PROJECT_CACHE = {}
 _TIER_CACHE_TIME = {}
 _TIER_CACHE_TTL = 6 * 3600.0
 
@@ -378,17 +379,18 @@ def normalize_subscription_tier(lca_res):
     }
 
 
-def fetch_account_tier(email, access_token, ua, force_refresh=False):
-    """Fetches and caches an account's Google subscription tier via loadCodeAssist."""
+def fetch_account_code_assist_info(email, access_token, ua, force_refresh=False, raise_on_401=False):
+    """Fetches and caches an account's Google subscription tier & cloudaicompanionProject via loadCodeAssist."""
     now = time.time()
     with _QUOTA_LOCK:
-        cached = _TIER_CACHE.get(email)
+        cached_tier = _TIER_CACHE.get(email)
+        cached_project = _PROJECT_CACHE.get(email, "")
         cached_at = _TIER_CACHE_TIME.get(email, 0.0)
-        if not force_refresh and cached and (now - cached_at) < _TIER_CACHE_TTL:
-            return dict(cached)
+        if not force_refresh and (cached_tier or cached_project) and (now - cached_at) < _TIER_CACHE_TTL:
+            return (dict(cached_tier) if cached_tier else None, cached_project)
 
     if not access_token:
-        return dict(cached) if cached else None
+        return (dict(cached_tier) if cached_tier else None, cached_project)
 
     try:
         req = urllib.request.Request(
@@ -403,14 +405,31 @@ def fetch_account_tier(email, access_token, ua, force_refresh=False):
         with urllib.request.urlopen(req, timeout=3.5) as r:
             res = json.loads(r.read().decode("utf-8"))
         tier = normalize_subscription_tier(res)
-        if tier:
+        raw_project = res.get("cloudaicompanionProject")
+        project = raw_project.strip() if isinstance(raw_project, str) else ""
+        if tier or project:
             with _QUOTA_LOCK:
-                _TIER_CACHE[email] = tier
+                if tier:
+                    _TIER_CACHE[email] = tier
+                if project:
+                    _PROJECT_CACHE[email] = project
                 _TIER_CACHE_TIME[email] = now
-            return dict(tier)
+            return (
+                dict(tier) if tier else (dict(cached_tier) if cached_tier else None),
+                project or cached_project,
+            )
+    except urllib.error.HTTPError as e:
+        if raise_on_401 and e.code == 401:
+            raise
     except Exception:
         pass
-    return dict(cached) if cached else None
+    return (dict(cached_tier) if cached_tier else None, cached_project)
+
+
+def fetch_account_tier(email, access_token, ua, force_refresh=False):
+    """Fetches and caches an account's Google subscription tier via loadCodeAssist."""
+    tier, _ = fetch_account_code_assist_info(email, access_token, ua, force_refresh=force_refresh)
+    return tier
 
 
 def load_account_meta(meta_file=None):
@@ -602,39 +621,67 @@ def fetch_quota_summary(email, force_refresh=False):
     elif isinstance(tok_obj, str):
         access_token = tok_obj
 
+    def _refresh_and_persist():
+        nonlocal access_token
+        if not refresh_token:
+            return None
+        new_tok = refresh_access_token(refresh_token)
+        if new_tok:
+            access_token = new_tok
+            if isinstance(tok_obj, dict):
+                tok_obj["access_token"] = new_tok
+                try:
+                    write_cred_blob(cred_file, json.dumps(cred_data).encode("utf-8"))
+                except Exception:
+                    pass
+        return new_tok
+
     # Always ensure valid access token
     if not access_token and refresh_token:
-        access_token = refresh_access_token(refresh_token)
-        if access_token and isinstance(tok_obj, dict):
-            tok_obj["access_token"] = access_token
-            try:
-                write_cred_blob(cred_file, json.dumps(cred_data).encode("utf-8"))
-            except Exception:
-                pass
+        _refresh_and_persist()
 
     if not access_token:
         return {"error": "Missing access token"}
 
     ua = get_antigravity_hub_user_agent()
     url = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-    req = urllib.request.Request(
-        url,
-        data=b"{}",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-            "User-Agent": ua
-        }
-    )
 
-    def do_call(tok):
-        req.add_header("Authorization", f"Bearer {tok}")
+    # Fetch cached tier & cloudaicompanionProject from loadCodeAssist (required by
+    # Free/Starter accounts, which reject empty {} bodies on quota endpoints with HTTP 403).
+    try:
+        tier_info, project = fetch_account_code_assist_info(
+            email, access_token, ua, force_refresh=force_refresh, raise_on_401=True
+        )
+    except urllib.error.HTTPError as e:
+        if e.code == 401 and refresh_token:
+            if _refresh_and_persist():
+                tier_info, project = fetch_account_code_assist_info(
+                    email, access_token, ua, force_refresh=True
+                )
+            else:
+                return {"error": "HTTP 401: Unauthorized (refresh failed)"}
+        else:
+            tier_info, project = (None, "")
+
+    def _build_body(proj):
+        return json.dumps({"project": proj}).encode("utf-8") if proj else b"{}"
+
+    def do_call(tok, proj=""):
+        req = urllib.request.Request(
+            url,
+            data=_build_body(proj),
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+                "User-Agent": ua
+            }
+        )
         with urllib.request.urlopen(req, timeout=3.5) as r:
             return json.loads(r.read().decode("utf-8"))
 
     try:
         try:
-            res = do_call(access_token)
+            res = do_call(access_token, project)
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 import random
@@ -645,18 +692,27 @@ def fetch_quota_summary(email, force_refresh=False):
                 return {"error": "HTTP 429: Rate limited by Google (backing off)"}
             if e.code == 401 and refresh_token:
                 # Refresh once
-                new_tok = refresh_access_token(refresh_token)
+                new_tok = _refresh_and_persist()
                 if new_tok:
-                    access_token = new_tok
-                    if isinstance(tok_obj, dict):
-                        tok_obj["access_token"] = new_tok
-                        try:
-                            write_cred_blob(cred_file, json.dumps(cred_data).encode("utf-8"))
-                        except Exception:
-                            pass
-                    res = do_call(new_tok)
+                    if not project:
+                        tier_info, project = fetch_account_code_assist_info(
+                            email, new_tok, ua, force_refresh=True
+                        )
+                    res = do_call(new_tok, project)
                 else:
                     return {"error": "HTTP 401: Unauthorized (refresh failed)"}
+            elif e.code == 403:
+                # Retry once after force-refreshing cloudaicompanionProject if not already sent
+                retry_tier, retry_proj = fetch_account_code_assist_info(
+                    email, access_token, ua, force_refresh=True
+                )
+                if retry_tier:
+                    tier_info = retry_tier
+                if retry_proj and retry_proj != project:
+                    project = retry_proj
+                    res = do_call(access_token, project)
+                else:
+                    return {"error": f"HTTP {e.code}"}
             else:
                 return {"error": f"HTTP {e.code}"}
 
@@ -683,13 +739,15 @@ def fetch_quota_summary(email, force_refresh=False):
 
         # Fallback: some accounts on newer model rollouts omit the Gemini (or Claude)
         # group in retrieveUserQuotaSummary; fill missing 5h buckets via retrieveUserQuota.
+        # Guard: Starter/Free accounts only have a weekly bucket (reset >12h away / matching
+        # weekly.resetTime), so never mislabel a weekly bucket as a 5h cycle.
         need_gemini_5h = not summary.get("gemini", {}).get("5h")
         need_claude_5h = not summary.get("claude", {}).get("5h")
         if need_gemini_5h or need_claude_5h:
             try:
                 fb_req = urllib.request.Request(
                     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota",
-                    data=b"{}",
+                    data=_build_body(project),
                     headers={
                         "Authorization": f"Bearer {access_token}",
                         "Content-Type": "application/json",
@@ -699,6 +757,8 @@ def fetch_quota_summary(email, force_refresh=False):
                 with urllib.request.urlopen(fb_req, timeout=3.5) as fb_r:
                     fb_res = json.loads(fb_r.read().decode("utf-8"))
 
+                gemini_weekly_rt = summary.get("gemini", {}).get("weekly", {}).get("resetTime", "")
+                claude_weekly_rt = summary.get("claude", {}).get("weekly", {}).get("resetTime", "")
                 g_best = None
                 c_best = None
                 for b in fb_res.get("buckets", []):
@@ -710,12 +770,15 @@ def fetch_quota_summary(email, force_refresh=False):
                     except (TypeError, ValueError):
                         continue
                     rt = b.get("resetTime", "")
+                    is_short_window = (not rt) or (get_seconds_until_reset(rt) <= 12 * 3600)
                     if need_gemini_5h and "gemini" in mid:
-                        if g_best is None or rem < g_best[0]:
-                            g_best = (rem, rt)
+                        if is_short_window and (not gemini_weekly_rt or rt != gemini_weekly_rt):
+                            if g_best is None or rem < g_best[0]:
+                                g_best = (rem, rt)
                     elif need_claude_5h and ("claude" in mid or "gpt" in mid):
-                        if c_best is None or rem < c_best[0]:
-                            c_best = (rem, rt)
+                        if is_short_window and (not claude_weekly_rt or rt != claude_weekly_rt):
+                            if c_best is None or rem < c_best[0]:
+                                c_best = (rem, rt)
 
                 if g_best is not None:
                     delta, local_target = parse_reset_delta(g_best[1])
@@ -736,7 +799,8 @@ def fetch_quota_summary(email, force_refresh=False):
             except Exception:
                 pass
 
-        tier_info = fetch_account_tier(email, access_token, ua, force_refresh=force_refresh)
+        if not tier_info:
+            tier_info = fetch_account_tier(email, access_token, ua, force_refresh=force_refresh)
         if not tier_info:
             with _QUOTA_LOCK:
                 prev = _QUOTA_CACHE.get(email, {})
@@ -1123,10 +1187,14 @@ def evaluate_account_recommendations(active_email, accounts, quotas):
         m = account_metrics.get(acc, {})
         if not m.get("valid") or m.get("is_dup"):
             continue
-        m_g5 = m.get("g5") if m.get("has_g5") else 0.0
-        m_gw = m.get("gw") if m.get("has_gw") else m_g5
-        if m_g5 < 20.0:
-            continue  # Not enough 5h cycle capacity
+        has_g5 = m.get("has_g5", False)
+        has_gw = m.get("has_gw", False)
+        if not has_g5 and not has_gw:
+            continue
+        m_g5 = m.get("g5") if has_g5 else m.get("gw")
+        m_gw = m.get("gw") if has_gw else m_g5
+        if (has_g5 and m_g5 < 20.0) or (not has_g5 and m_gw < 15.0):
+            continue  # Not enough capacity
 
         # Standby score: capacity + reset urgency bonus
         score = (m_g5 * 0.4) + (m_gw * 0.3)
@@ -1196,11 +1264,15 @@ def score_account(quota_data):
     claude = quota_data.get("claude", {})
     g5_val = gemini.get("5h", {}).get("remaining")
     gw_val = gemini.get("weekly", {}).get("remaining")
-    g5 = float(g5_val) if isinstance(g5_val, (int, float)) else 0.0
-    gw = float(gw_val) if isinstance(gw_val, (int, float)) else g5
+    has_g5 = isinstance(g5_val, (int, float))
+    has_gw = isinstance(gw_val, (int, float))
+    if not has_g5 and not has_gw:
+        return 0.0
+    g5 = float(g5_val) if has_g5 else float(gw_val)
+    gw = float(gw_val) if has_gw else g5
     c5 = float(claude.get("5h", {}).get("remaining", 0.0))
     cw = float(claude.get("weekly", {}).get("remaining", 0.0))
-    if g5 < 10.0:
+    if (has_g5 and g5 < 10.0) or (not has_g5 and gw < 10.0):
         return 0.0
     gw_sec = get_seconds_until_reset(gemini.get("weekly", {}).get("resetTime", ""))
     urgency = 0.0

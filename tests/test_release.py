@@ -320,6 +320,101 @@ class TestInstallerAndPrivacyGuardrails(unittest.TestCase):
             self.assertEqual(cleared, {})
             self.assertEqual(switcher.load_account_meta(meta_file=meta_file), {})
 
+    def test_starter_quota_passes_project_and_avoids_fake_5h_bucket(self):
+        import io
+        import json
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+        import urllib.error
+        import switcher
+
+        weekly_reset = (datetime.now(timezone.utc) + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        seen_bodies = {}
+
+        class _FakeResp:
+            def __init__(self, payload):
+                self._data = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def fake_urlopen(req, timeout=3.5):
+            url = req.full_url
+            body = json.loads((req.data or b"{}").decode("utf-8"))
+            seen_bodies[url.split(":")[-1]] = body
+            if url.endswith(":loadCodeAssist"):
+                return _FakeResp({
+                    "cloudaicompanionProject": "aicode-consumers",
+                    "paidTier": {"id": "free-tier", "name": "Antigravity Starter Quota"},
+                })
+            if url.endswith(":retrieveUserQuotaSummary"):
+                if body.get("project") != "aicode-consumers":
+                    raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+                return _FakeResp({
+                    "groups": [{
+                        "displayName": "Gemini Models",
+                        "buckets": [{
+                            "window": "weekly",
+                            "remainingFraction": 0.97,
+                            "resetTime": weekly_reset,
+                        }],
+                    }]
+                })
+            if url.endswith(":retrieveUserQuota"):
+                if body.get("project") != "aicode-consumers":
+                    raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+                return _FakeResp({
+                    "buckets": [{
+                        "modelId": "gemini-4-hydrogen-high",
+                        "remainingFraction": 0.97,
+                        "resetTime": weekly_reset,
+                    }]
+                })
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            email = "starter@example.com"
+            acc_dir = Path(tmpdir) / email
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            cred_file = acc_dir / "cred.bin"
+            cred_file.write_bytes(b"placeholder")
+            cred_payload = json.dumps({"token": {"access_token": "tok-123"}}).encode("utf-8")
+
+            with mock.patch.object(switcher, "get_account_dir", return_value=str(acc_dir)), \
+                 mock.patch.object(switcher, "read_cred_blob", return_value=cred_payload), \
+                 mock.patch.object(switcher, "ensure_dirs"), \
+                 mock.patch.object(switcher, "get_active_email", return_value="other@example.com"), \
+                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                switcher._QUOTA_CACHE.pop(email, None)
+                switcher._TIER_CACHE.pop(email, None)
+                switcher._PROJECT_CACHE.pop(email, None)
+                summary = switcher.fetch_quota_summary(email, force_refresh=True)
+
+            self.assertNotIn("error", summary)
+            self.assertEqual(seen_bodies.get("retrieveUserQuotaSummary"), {"project": "aicode-consumers"})
+            self.assertEqual(seen_bodies.get("retrieveUserQuota"), {"project": "aicode-consumers"})
+            self.assertAlmostEqual(summary["gemini"]["weekly"]["remaining"], 97.0, places=1)
+            self.assertNotIn("5h", summary["gemini"])
+            self.assertEqual(summary["tier"]["tier_label"], "FREE")
+
+            # Weekly-only account should remain eligible for scoring & recommendations
+            self.assertGreater(switcher.score_account(summary), 0.0)
+            recs = switcher.evaluate_account_recommendations(
+                "depleted@example.com",
+                ["depleted@example.com", email],
+                {
+                    "depleted@example.com": {"gemini": {"5h": {"remaining": 0.0}, "weekly": {"remaining": 50.0}}},
+                    email: summary,
+                },
+            )
+            self.assertEqual(recs["best"], email)
+
 
 if __name__ == "__main__":
     unittest.main()
