@@ -1316,7 +1316,7 @@ async function loadAnalytics() {
           l1: 'Combined Volume', b1: 'AGY + OC',
           l2: 'Blended Cache Hit', b2: 'AGY + OC', f2: 'Cache Read',
           l3: 'Offload Split', b3: 'AGY / OC',
-          l4: 'Blended Speed', b4: 'TOK / S', f4: 'API Equiv.'
+          l4: 'Antigravity Speed', b4: 'AGY · OC', f4: 'OpenCode Go'
         }
       };
       const m = map[src] || map.antigravity;
@@ -1447,23 +1447,28 @@ async function loadAnalytics() {
         if (footRight) footRight.innerHTML = `OC: <strong id="stat-output-tokens">${fmt(offload.oc_tokens || outp)}</strong>`;
       }
 
-      // Velocity / speed card
+      // Velocity / speed card — keep Antigravity speed and OpenCode Go speed strictly separate
       const tpm = burn.tokens_per_min || 0;
       const burnTps = burn.tokens_per_sec !== undefined ? burn.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
       const hourly = burn.tokens_last_hour !== undefined ? burn.tokens_last_hour : Math.round(tpm * 60);
-      const decodeTps = speed.decode_tok_s !== undefined ? speed.decode_tok_s : burnTps;
-      const peakTps = speed.peak_tok_s !== undefined ? speed.peak_tok_s : decodeTps;
+      const agTps = offload.ag_tok_s !== undefined ? Number(offload.ag_tok_s) : burnTps;
+      const ocTps = offload.oc_tok_s !== undefined ? Number(offload.oc_tok_s) : (speed.decode_tok_s !== undefined ? Number(speed.decode_tok_s) : 0);
+      const peakTps = speed.peak_tok_s !== undefined ? Number(speed.peak_tok_s) : ocTps;
 
-      const headTps = src === 'antigravity' ? burnTps : decodeTps;
-      document.getElementById('top-burn-rate').innerText = `${_fmtRate(headTps)} tok/s (${fmt(tpm)}/m)`;
+      // Page 1 Accounts velocity pill always reflects Antigravity's own speed
+      if (src !== 'opencode') {
+        document.getElementById('top-burn-rate').innerText = `${_fmtRate(src === 'combined' ? agTps : burnTps)} tok/s (${fmt(tpm)}/m)`;
+      }
+
+      const heroTps = src === 'opencode' ? ocTps : (src === 'combined' ? agTps : burnTps);
       const statTps = document.getElementById('stat-tokens-per-sec');
-      if (statTps) statTps.innerText = `${_fmtRate(headTps)} tok/s`;
+      if (statTps) statTps.innerText = `${_fmtRate(heroTps)} tok/s`;
       const statTpm = document.getElementById('stat-tokens-per-min');
       if (statTpm) {
         if (src === 'opencode') {
           statTpm.innerText = `median ${_fmtRate(speed.median_tok_s)} · peak ${_fmtRate(peakTps)} tok/s`;
         } else if (src === 'combined') {
-          statTpm.innerText = `${fmt(hourly)} tok last hour`;
+          statTpm.innerText = `${fmt(tpm)} tok/min · ${fmt(hourly)} tok/h`;
         } else {
           statTpm.innerText = `${fmt(tpm)} tok/min total burn`;
         }
@@ -1471,7 +1476,7 @@ async function loadAnalytics() {
       const statHourly = document.getElementById('stat-hourly-burn');
       if (statHourly) {
         if (src === 'opencode') statHourly.innerText = `${_fmtRate(peakTps)} tok/s`;
-        else if (src === 'combined') statHourly.innerText = _fmtUsd(tot.api_equiv_usd || 0);
+        else if (src === 'combined') statHourly.innerText = `${_fmtRate(ocTps)} tok/s`;
         else statHourly.innerText = `${fmt(hourly)} tok/h`;
       }
 
@@ -1614,8 +1619,8 @@ async function loadAnalytics() {
 
       setTxt('comb-volume-split', `${fmt(os.ag_tokens || 0)} / ${fmt(os.oc_tokens || 0)}`);
       setTxt('comb-turns-split', `${fmt(os.ag_turns || 0)} / ${fmt(os.oc_turns || 0)}`);
-      setTxt('comb-cache-split', `${_fmtRate(os.ag_cache_rate)}% / ${_fmtRate(os.oc_cache_rate)}%`);
-      setTxt('comb-speed-split', `${_fmtRate(os.ag_tok_s)} / ${_fmtRate(os.oc_tok_s)} tok/s`);
+      setTxt('comb-cache-split', `AGY ${_fmtRate(os.ag_cache_rate)}% · OC ${_fmtRate(os.oc_cache_rate)}%`);
+      setTxt('comb-speed-split', `AGY ${_fmtRate(os.ag_tok_s)} · OC ${_fmtRate(os.oc_tok_s)} tok/s`);
     }
 
 
