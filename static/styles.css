@@ -589,7 +589,10 @@ span svg + span,
 .opt-dual-grid.opt-single-col {
   grid-template-columns: minmax(0, 1fr);
 }
-.opt-hidden {
+.opt-hidden,
+.swiss-segment-track.hidden,
+.swiss-badge.hidden,
+.swiss-select.hidden {
   display: none !important;
 }
 

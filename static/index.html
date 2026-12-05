@@ -6,7 +6,7 @@
   <link rel="icon" type="image/png" href="/static/app_icon.png">
   <style>html,body{background:#111110;color:#f2f0ea;margin:0;}</style>
   <link rel="stylesheet" href="/static/tailwind.css">
-  <link rel="stylesheet" href="/static/styles.css?v=9">
+  <link rel="stylesheet" href="/static/styles.css?v=10">
 </head>
 <body class="bg-canvas swiss-text-primary min-h-screen flex flex-col antialiased">
 
@@ -167,40 +167,24 @@
 
       <!-- 2. Filter & Export Toolbar -->
       <div class="swiss-card p-2.5 px-3 flex flex-wrap items-center justify-between gap-2.5">
-        <div class="flex items-center flex-wrap gap-2">
-          <!-- Time Filter Buttons -->
-          <div class="swiss-segment-track gap-0.5" id="time-filter-group" role="group" aria-label="Timeframe filter">
-            <button type="button" onclick="setTimeRange('today')" class="time-btn" data-range="today">Today</button>
-            <button type="button" onclick="setTimeRange('7d')" class="time-btn" data-range="7d">Last 7D</button>
-            <button type="button" onclick="setTimeRange('month')" class="time-btn active" data-range="month">Month</button>
-            <button type="button" onclick="setTimeRange('year')" class="time-btn" data-range="year">Year</button>
-            <button type="button" onclick="setTimeRange('all')" class="time-btn" data-range="all">All Time</button>
-          </div>
-
-          <!-- Telemetry Source Switcher (OpenCode enabled only) -->
-          <div class="swiss-segment-track gap-0.5 hidden" id="analytics-source-group" role="group" aria-label="Telemetry source">
-            <button type="button" class="time-btn source-btn active" data-source="antigravity" onclick="setAnalyticsSource('antigravity')">Antigravity</button>
-            <button type="button" class="time-btn source-btn" data-source="opencode" onclick="setAnalyticsSource('opencode')">OpenCode</button>
-            <button type="button" class="time-btn source-btn" data-source="combined" onclick="setAnalyticsSource('combined')">Combined</button>
-          </div>
-
-          <!-- OpenCode Scope Switcher (OpenCode / Combined only) -->
-          <div class="swiss-segment-track gap-0.5 hidden" id="oc-scope-group" role="group" aria-label="OpenCode scope">
-            <button type="button" class="time-btn oc-scope-btn active" data-scope="all" onclick="setOpenCodeScope('all')">All</button>
-            <button type="button" class="time-btn oc-scope-btn" data-scope="opencode-go" onclick="setOpenCodeScope('opencode-go')">OpenCode Go</button>
-            <button type="button" class="time-btn oc-scope-btn" data-scope="swarm" onclick="setOpenCodeScope('swarm')">Swarm Only</button>
-          </div>
-
-          <!-- Live Worker Counter -->
-          <span id="oc-live-workers-pill" class="swiss-badge swiss-badge-sage gap-1 hidden" title="Active OpenCode worker sessions">
-            <span class="status-dot w-1.5 h-1.5 shrink-0" style="background-color: var(--sage-text); border-radius: 1px;" aria-hidden="true"></span>
-            <span id="oc-live-workers-text">0 running</span>
-          </span>
+        <!-- Time Filter Buttons -->
+        <div class="swiss-segment-track gap-0.5" id="time-filter-group" role="group" aria-label="Timeframe filter">
+          <button type="button" onclick="setTimeRange('today')" class="time-btn" data-range="today">Today</button>
+          <button type="button" onclick="setTimeRange('7d')" class="time-btn" data-range="7d">Last 7D</button>
+          <button type="button" onclick="setTimeRange('month')" class="time-btn active" data-range="month">Month</button>
+          <button type="button" onclick="setTimeRange('year')" class="time-btn" data-range="year">Year</button>
+          <button type="button" onclick="setTimeRange('all')" class="time-btn" data-range="all">All Time</button>
         </div>
 
-        <!-- Account / Model Selector Dropdowns & Export Actions -->
+        <!-- Source / Account Dropdowns & Export Actions -->
         <div class="flex items-center flex-wrap gap-2">
-          <select id="analytics-oc-model-select" onchange="onOpenCodeModelChange()" aria-label="Select OpenCode model" class="swiss-select h-7 text-xs hidden">
+          <select id="analytics-source-select" onchange="setAnalyticsSource(this.value)" aria-label="Select telemetry source" class="swiss-select h-7 text-xs opt-hidden">
+            <option value="combined">All (AGY + OpenCode Go)</option>
+            <option value="antigravity">Antigravity Only</option>
+            <option value="opencode">OpenCode Go Only</option>
+          </select>
+
+          <select id="analytics-oc-model-select" onchange="onOpenCodeModelChange()" aria-label="Select OpenCode model" class="swiss-select h-7 text-xs opt-hidden">
             <option value="all">All Models</option>
           </select>
 
@@ -440,7 +424,7 @@
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-1.5 min-w-0">
               <svg class="w-3.5 h-3.5 swiss-text-sage shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-              <h3 class="text-xs font-semibold swiss-text-primary truncate">OpenCode Speed, TTFT &amp; Reasoning</h3>
+              <h3 class="text-xs font-semibold swiss-text-primary truncate">OpenCode Go · Speed, TTFT &amp; Reasoning</h3>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <span class="swiss-badge swiss-badge-sage" id="oc-peak-tps-badge">Peak: -- tok/s</span>
@@ -492,7 +476,7 @@
           <div class="flex items-center justify-between gap-2">
             <div class="flex items-center gap-1.5 min-w-0">
               <svg class="w-3.5 h-3.5 swiss-text-accent shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-              <h3 class="text-xs font-semibold swiss-text-primary truncate">Tool Execution &amp; Worker Activity</h3>
+              <h3 class="text-xs font-semibold swiss-text-primary truncate">OpenCode Go · Tools &amp; Activity</h3>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
               <span class="swiss-badge swiss-badge-sage gap-1" id="oc-workers-status-badge">
@@ -509,7 +493,7 @@
               <div class="cm-strip-val truncate" id="oc-tool-calls">0</div>
             </div>
             <div class="cm-strip-cell">
-              <div class="swiss-micro-label">Swarm Runs</div>
+              <div class="swiss-micro-label">Sessions</div>
               <div class="cm-strip-val truncate swiss-text-accent" id="oc-swarm-count">0</div>
             </div>
             <div class="cm-strip-cell">
@@ -520,7 +504,7 @@
 
           <div class="opt-chart-block">
             <div class="flex items-center justify-between gap-2">
-              <span class="swiss-micro-label truncate">Worker Activity by Day</span>
+              <span class="swiss-micro-label truncate">OpenCode Go Activity by Day</span>
               <div class="flex items-center gap-2 shrink-0">
                 <span class="text-[10px] font-mono swiss-text-muted" id="oc-active-days-label">0d active</span>
                 <span class="swiss-badge swiss-badge-sage" id="oc-peak-day-badge">Peak: --</span>
@@ -814,7 +798,13 @@
 
           <!-- Session Switcher Dropdown & Live Controls -->
           <div class="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-            <div class="min-w-[260px] sm:min-w-[360px] max-w-full">
+            <select id="sessions-source-select" onchange="setSessionsSource(this.value)" aria-label="Select session source" class="swiss-select h-7 text-xs opt-hidden">
+              <option value="all">All Sources</option>
+              <option value="antigravity">Antigravity Only</option>
+              <option value="opencode">OpenCode Go Only</option>
+            </select>
+
+            <div class="min-w-[240px] sm:min-w-[320px] max-w-full">
               <select id="session-dropdown-select" onchange="onSessionSelectChange(this.value)" aria-label="Select session" class="swiss-select w-full h-7 text-xs">
                 <option value="">Detecting sessions...</option>
               </select>
@@ -829,20 +819,6 @@
               <svg class="w-3.5 h-3.5 swiss-text-secondary shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
               <span>Reload</span>
             </button>
-          </div>
-        </div>
-
-        <!-- Fleet Source & Scope Switchers (OpenCode enabled only) -->
-        <div class="flex flex-wrap items-center gap-2 pb-1">
-          <div class="swiss-segment-track gap-0.5 hidden" id="sessions-source-group" role="group" aria-label="Session source">
-            <button type="button" class="time-btn sessions-source-btn active" data-source="antigravity" onclick="setSessionsSource('antigravity')">Antigravity</button>
-            <button type="button" class="time-btn sessions-source-btn" data-source="opencode" onclick="setSessionsSource('opencode')">OpenCode</button>
-            <button type="button" class="time-btn sessions-source-btn" data-source="all" onclick="setSessionsSource('all')">All</button>
-          </div>
-          <div class="swiss-segment-track gap-0.5 hidden" id="sessions-oc-scope-group" role="group" aria-label="OpenCode session scope">
-            <button type="button" class="time-btn sessions-oc-scope-btn active" data-scope="all" onclick="setSessionsOpencodeScope('all')">All</button>
-            <button type="button" class="time-btn sessions-oc-scope-btn" data-scope="opencode-go" onclick="setSessionsOpencodeScope('opencode-go')">OpenCode Go</button>
-            <button type="button" class="time-btn sessions-oc-scope-btn" data-scope="swarm" onclick="setSessionsOpencodeScope('swarm')">Swarm Only</button>
           </div>
         </div>
 
@@ -1128,6 +1104,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

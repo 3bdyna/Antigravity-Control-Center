@@ -14,12 +14,14 @@ let currentState = null;
     let cachedSessionTurns = [];
     let cachedTurnsSessionId = null;
 
-    // OpenCode / DeepSeek telemetry state
+    // OpenCode Go / DeepSeek telemetry state (defaults to combined both when available)
     let analyticsSource = 'antigravity';
-    let opencodeScope = 'all';
+    let userPickedAnalyticsSource = false;
+    let opencodeScope = 'opencode-go';
     let opencodeModelFilter = 'all';
     let sessionsSource = 'antigravity';
-    let sessionsOpencodeScope = 'all';
+    let userPickedSessionsSource = false;
+    let sessionsOpencodeScope = 'opencode-go';
     let opencodeStatus = null;
     let opencodeAvailable = false;
 
@@ -703,31 +705,25 @@ let currentState = null;
     }
 
     // ==========================================
-    // OpenCode / DeepSeek telemetry mode controller
+    // OpenCode Go / DeepSeek telemetry controller
     // ==========================================
-    function _toggleElHidden(id, isHidden) {
+    function _toggleOptHidden(id, isHidden) {
       const el = document.getElementById(id);
       if (!el) return;
-      if (isHidden) el.classList.add('hidden');
-      else el.classList.remove('hidden');
-    }
-
-    function _setSegmentActive(selector, attr, value) {
-      document.querySelectorAll(selector).forEach(function (b) {
-        b.classList.toggle('active', b.getAttribute(attr) === value);
-      });
+      if (isHidden) el.classList.add('opt-hidden');
+      else el.classList.remove('opt-hidden');
     }
 
     function _updateOpenCodeModelSelectVisibility() {
-      const sel = document.getElementById('analytics-oc-model-select');
-      if (!sel) return;
-      if (opencodeAvailable && analyticsSource === 'opencode') sel.classList.remove('hidden');
-      else sel.classList.add('hidden');
+      _toggleOptHidden('analytics-oc-model-select', !(opencodeAvailable && analyticsSource === 'opencode'));
+      _toggleOptHidden('analytics-account-select', opencodeAvailable && analyticsSource === 'opencode');
     }
 
     function syncOpenCodeVisibility(ocStatus, settingEnabled) {
+      const wasAvailable = opencodeAvailable;
       opencodeStatus = ocStatus || null;
-      opencodeAvailable = Boolean(ocStatus && ocStatus.enabled && ocStatus.has_data);
+      const hasGoData = Boolean(ocStatus && (Number(ocStatus.go_sessions || 0) > 0 || ocStatus.has_data));
+      opencodeAvailable = Boolean(ocStatus && ocStatus.enabled && hasGoData);
       const detected = Boolean(ocStatus && ocStatus.detected);
       const enabled = settingEnabled !== false;
 
@@ -741,26 +737,15 @@ let currentState = null;
         statusLabel.style.color = enabled ? 'var(--sage-text)' : '';
       }
 
-      _toggleElHidden('analytics-source-group', !opencodeAvailable);
-      _toggleElHidden('sessions-source-group', !opencodeAvailable);
-
-      const workers = (ocStatus && Number(ocStatus.active_workers)) || 0;
-      const pill = document.getElementById('oc-live-workers-pill');
-      if (pill) {
-        if (workers > 0) pill.classList.remove('hidden');
-        else pill.classList.add('hidden');
-      }
-      const pillText = document.getElementById('oc-live-workers-text');
-      if (pillText) pillText.innerText = workers + ' running';
+      _toggleOptHidden('analytics-source-select', !opencodeAvailable);
+      _toggleOptHidden('sessions-source-select', !opencodeAvailable);
 
       if (!opencodeAvailable) {
         let changed = false;
         if (analyticsSource !== 'antigravity') { analyticsSource = 'antigravity'; changed = true; }
         if (sessionsSource !== 'antigravity') { sessionsSource = 'antigravity'; changed = true; }
-        _setSegmentActive('.source-btn', 'data-source', 'antigravity');
-        _setSegmentActive('.sessions-source-btn', 'data-source', 'antigravity');
-        _toggleElHidden('oc-scope-group', true);
-        _toggleElHidden('sessions-oc-scope-group', true);
+        userPickedAnalyticsSource = false;
+        userPickedSessionsSource = false;
         _updateOpenCodeModelSelectVisibility();
         if (changed) {
           if (currentTab === 'analytics') loadAnalytics();
@@ -769,28 +754,39 @@ let currentState = null;
         return;
       }
 
-      _setSegmentActive('.source-btn', 'data-source', analyticsSource);
-      _setSegmentActive('.sessions-source-btn', 'data-source', sessionsSource);
-      _setSegmentActive('.oc-scope-btn', 'data-scope', opencodeScope);
-      _setSegmentActive('.sessions-oc-scope-btn', 'data-scope', sessionsOpencodeScope);
-      _toggleElHidden('oc-scope-group', analyticsSource === 'antigravity');
-      _toggleElHidden('sessions-oc-scope-group', sessionsSource === 'antigravity');
+      // Default to BOTH (Antigravity + OpenCode Go) automatically when OpenCode Go is detected
+      let switchedToDefault = false;
+      if (!wasAvailable) {
+        if (!userPickedAnalyticsSource && analyticsSource !== 'combined') {
+          analyticsSource = 'combined';
+          switchedToDefault = true;
+        }
+        if (!userPickedSessionsSource && sessionsSource !== 'all') {
+          sessionsSource = 'all';
+          switchedToDefault = true;
+        }
+      }
+
+      const aSel = document.getElementById('analytics-source-select');
+      if (aSel) aSel.value = analyticsSource;
+      const sSel = document.getElementById('sessions-source-select');
+      if (sSel) sSel.value = sessionsSource;
       _updateOpenCodeModelSelectVisibility();
+
+      if (switchedToDefault) {
+        if (currentTab === 'analytics') loadAnalytics();
+        else if (currentTab === 'sessions') loadFleetSessions();
+      }
     }
 
     function setAnalyticsSource(src) {
       if (src !== 'opencode' && src !== 'combined') src = 'antigravity';
       if (src !== 'antigravity' && !opencodeAvailable) src = 'antigravity';
+      userPickedAnalyticsSource = true;
       analyticsSource = src;
-      _setSegmentActive('.source-btn', 'data-source', src);
-      _toggleElHidden('oc-scope-group', src === 'antigravity');
+      const aSel = document.getElementById('analytics-source-select');
+      if (aSel) aSel.value = src;
       _updateOpenCodeModelSelectVisibility();
-      loadAnalytics();
-    }
-
-    function setOpenCodeScope(scope) {
-      opencodeScope = scope || 'all';
-      _setSegmentActive('.oc-scope-btn', 'data-scope', opencodeScope);
       loadAnalytics();
     }
 
@@ -803,15 +799,10 @@ let currentState = null;
     function setSessionsSource(src) {
       if (src !== 'opencode' && src !== 'all') src = 'antigravity';
       if (src !== 'antigravity' && !opencodeAvailable) src = 'antigravity';
+      userPickedSessionsSource = true;
       sessionsSource = src;
-      _setSegmentActive('.sessions-source-btn', 'data-source', src);
-      _toggleElHidden('sessions-oc-scope-group', src === 'antigravity');
-      loadFleetSessions();
-    }
-
-    function setSessionsOpencodeScope(scope) {
-      sessionsOpencodeScope = scope || 'all';
-      _setSegmentActive('.sessions-oc-scope-btn', 'data-scope', sessionsOpencodeScope);
+      const sSel = document.getElementById('sessions-source-select');
+      if (sSel) sSel.value = src;
       loadFleetSessions();
     }
 
@@ -1274,9 +1265,9 @@ async function loadAnalytics() {
       const accSel = document.getElementById('analytics-account-select');
       const acc = accSel ? accSel.value : 'all';
 
-      // Keep mode controls in sync (source switcher may be hidden/unavailable).
-      _setSegmentActive('.source-btn', 'data-source', analyticsSource);
-      _toggleElHidden('oc-scope-group', analyticsSource === 'antigravity');
+      // Keep mode controls in sync (source dropdown may be hidden/unavailable).
+      const aSel = document.getElementById('analytics-source-select');
+      if (aSel) aSel.value = analyticsSource;
       _updateOpenCodeModelSelectVisibility();
 
       let summaryUrl = `/api/tokens/summary?range=${currentTimeRange}&account=${encodeURIComponent(acc)}&source=${analyticsSource}`;
@@ -1297,8 +1288,8 @@ async function loadAnalytics() {
       // Feature 5: Load 24-Hour Productivity Data
       loadHourlyData(acc);
 
-      // Optimizer Live Stats (context-mode + agy-fast) — Antigravity mode only.
-      if (analyticsSource === 'antigravity') {
+      // Optimizer Live Stats (context-mode + agy-fast) — show in both Antigravity & Combined modes
+      if (analyticsSource !== 'opencode') {
         loadContextModeData();
         loadAgyFastData();
       } else {
@@ -1487,10 +1478,10 @@ async function loadAnalytics() {
       // Model selector population for OpenCode
       if (Array.isArray(data.available_models)) _populateOpenCodeModels(data.available_models);
 
-      // Telemetry panels visibility
+      // Telemetry panels visibility: show OpenCode Go deep cards in BOTH Combined (default) and OpenCode Only modes
       const ocGrid = document.getElementById('oc-telemetry-grid');
       if (ocGrid) {
-        if (src === 'opencode') ocGrid.classList.remove('opt-hidden');
+        if (src === 'opencode' || src === 'combined') ocGrid.classList.remove('opt-hidden');
         else ocGrid.classList.add('opt-hidden');
       }
       const combCard = document.getElementById('combined-offload-card');
@@ -1499,9 +1490,9 @@ async function loadAnalytics() {
         else combCard.classList.add('hidden');
       }
       const optGrid = document.getElementById('opt-dual-grid');
-      if (optGrid && src !== 'antigravity') optGrid.classList.add('opt-hidden');
+      if (optGrid && src === 'opencode') optGrid.classList.add('opt-hidden');
 
-      if (src === 'opencode') renderOpenCodeTelemetry(data);
+      if (src === 'opencode' || src === 'combined') renderOpenCodeTelemetry(data);
       if (src === 'combined') renderCombinedOffload(data);
 
       // Timeline & Model Split & Events
@@ -1512,7 +1503,7 @@ async function loadAnalytics() {
 
     function renderOpenCodeTelemetry(data) {
       if (!data) return;
-      const tot = data.totals || {};
+      const tot = data.opencode_totals || data.totals || {};
       const sp = data.speed || {};
       const rel = data.reliability || {};
       const tools = data.tools || {};
@@ -2458,10 +2449,7 @@ async function loadAnalytics() {
 
       const subBadge = document.getElementById('session-subagent-badge');
       if (subBadge) {
-        if (isOc && s.is_swarm) {
-          subBadge.classList.remove('hidden');
-          subBadge.innerText = 'Swarm Worker';
-        } else if (s.is_subagent) {
+        if (!isOc && s.is_subagent) {
           subBadge.classList.remove('hidden');
           subBadge.innerText = s.agent_name ? `Subagent: ${s.agent_name}` : 'Subagent';
         } else {

@@ -2158,6 +2158,7 @@ def merge_combined_summary(ag_summary, oc_summary):
         "scope": oc_summary.get("scope", "all"),
         "model_filter": oc_summary.get("model_filter", "all"),
         "totals": totals,
+        "opencode_totals": oc_totals,
         "burn_rate": burn_rate,
         "speed": oc_speed,
         "reliability": oc_summary.get("reliability") or {},
