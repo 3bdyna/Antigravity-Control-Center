@@ -14,6 +14,15 @@ let currentState = null;
     let cachedSessionTurns = [];
     let cachedTurnsSessionId = null;
 
+    // OpenCode / DeepSeek telemetry state
+    let analyticsSource = 'antigravity';
+    let opencodeScope = 'all';
+    let opencodeModelFilter = 'all';
+    let sessionsSource = 'antigravity';
+    let sessionsOpencodeScope = 'all';
+    let opencodeStatus = null;
+    let opencodeAvailable = false;
+
     // Native Window Dragging on Header
     const header = document.getElementById('header-bar');
     header.addEventListener('mousedown', (e) => {
@@ -657,6 +666,10 @@ let currentState = null;
         renderAccounts();
         updateAutopilotUI();
         updateAntigravityPatchUI();
+        syncOpenCodeVisibility(
+          currentState ? currentState.opencode : null,
+          currentState ? currentState.enable_opencode_tracking !== false : true
+        );
 
         if (currentState.burn_rate !== undefined) {
           const tpm = currentState.burn_rate || 0;
@@ -689,6 +702,148 @@ let currentState = null;
       loadAnalytics();
     }
 
+    // ==========================================
+    // OpenCode / DeepSeek telemetry mode controller
+    // ==========================================
+    function _toggleElHidden(id, isHidden) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      if (isHidden) el.classList.add('hidden');
+      else el.classList.remove('hidden');
+    }
+
+    function _setSegmentActive(selector, attr, value) {
+      document.querySelectorAll(selector).forEach(function (b) {
+        b.classList.toggle('active', b.getAttribute(attr) === value);
+      });
+    }
+
+    function _updateOpenCodeModelSelectVisibility() {
+      const sel = document.getElementById('analytics-oc-model-select');
+      if (!sel) return;
+      if (opencodeAvailable && analyticsSource === 'opencode') sel.classList.remove('hidden');
+      else sel.classList.add('hidden');
+    }
+
+    function syncOpenCodeVisibility(ocStatus, settingEnabled) {
+      opencodeStatus = ocStatus || null;
+      opencodeAvailable = Boolean(ocStatus && ocStatus.enabled && ocStatus.has_data);
+      const detected = Boolean(ocStatus && ocStatus.detected);
+      const enabled = settingEnabled !== false;
+
+      const toggleRow = document.getElementById('opencode-tracking-toggle-row');
+      if (toggleRow) toggleRow.classList.toggle('hidden', !detected);
+      const toggle = document.getElementById('settings-opencode-toggle');
+      if (toggle) toggle.checked = enabled;
+      const statusLabel = document.getElementById('opencode-tracking-status-label');
+      if (statusLabel) {
+        statusLabel.innerText = enabled ? 'ON' : 'OFF';
+        statusLabel.style.color = enabled ? 'var(--sage-text)' : '';
+      }
+
+      _toggleElHidden('analytics-source-group', !opencodeAvailable);
+      _toggleElHidden('sessions-source-group', !opencodeAvailable);
+
+      const workers = (ocStatus && Number(ocStatus.active_workers)) || 0;
+      const pill = document.getElementById('oc-live-workers-pill');
+      if (pill) {
+        if (workers > 0) pill.classList.remove('hidden');
+        else pill.classList.add('hidden');
+      }
+      const pillText = document.getElementById('oc-live-workers-text');
+      if (pillText) pillText.innerText = workers + ' running';
+
+      if (!opencodeAvailable) {
+        let changed = false;
+        if (analyticsSource !== 'antigravity') { analyticsSource = 'antigravity'; changed = true; }
+        if (sessionsSource !== 'antigravity') { sessionsSource = 'antigravity'; changed = true; }
+        _setSegmentActive('.source-btn', 'data-source', 'antigravity');
+        _setSegmentActive('.sessions-source-btn', 'data-source', 'antigravity');
+        _toggleElHidden('oc-scope-group', true);
+        _toggleElHidden('sessions-oc-scope-group', true);
+        _updateOpenCodeModelSelectVisibility();
+        if (changed) {
+          if (currentTab === 'analytics') loadAnalytics();
+          else if (currentTab === 'sessions') loadFleetSessions();
+        }
+        return;
+      }
+
+      _setSegmentActive('.source-btn', 'data-source', analyticsSource);
+      _setSegmentActive('.sessions-source-btn', 'data-source', sessionsSource);
+      _setSegmentActive('.oc-scope-btn', 'data-scope', opencodeScope);
+      _setSegmentActive('.sessions-oc-scope-btn', 'data-scope', sessionsOpencodeScope);
+      _toggleElHidden('oc-scope-group', analyticsSource === 'antigravity');
+      _toggleElHidden('sessions-oc-scope-group', sessionsSource === 'antigravity');
+      _updateOpenCodeModelSelectVisibility();
+    }
+
+    function setAnalyticsSource(src) {
+      if (src !== 'opencode' && src !== 'combined') src = 'antigravity';
+      if (src !== 'antigravity' && !opencodeAvailable) src = 'antigravity';
+      analyticsSource = src;
+      _setSegmentActive('.source-btn', 'data-source', src);
+      _toggleElHidden('oc-scope-group', src === 'antigravity');
+      _updateOpenCodeModelSelectVisibility();
+      loadAnalytics();
+    }
+
+    function setOpenCodeScope(scope) {
+      opencodeScope = scope || 'all';
+      _setSegmentActive('.oc-scope-btn', 'data-scope', opencodeScope);
+      loadAnalytics();
+    }
+
+    function onOpenCodeModelChange() {
+      const sel = document.getElementById('analytics-oc-model-select');
+      opencodeModelFilter = sel ? (sel.value || 'all') : 'all';
+      loadAnalytics();
+    }
+
+    function setSessionsSource(src) {
+      if (src !== 'opencode' && src !== 'all') src = 'antigravity';
+      if (src !== 'antigravity' && !opencodeAvailable) src = 'antigravity';
+      sessionsSource = src;
+      _setSegmentActive('.sessions-source-btn', 'data-source', src);
+      _toggleElHidden('sessions-oc-scope-group', src === 'antigravity');
+      loadFleetSessions();
+    }
+
+    function setSessionsOpencodeScope(scope) {
+      sessionsOpencodeScope = scope || 'all';
+      _setSegmentActive('.sessions-oc-scope-btn', 'data-scope', sessionsOpencodeScope);
+      loadFleetSessions();
+    }
+
+    async function toggleOpenCodeTracking(enabled) {
+      const val = Boolean(enabled);
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enable_opencode_tracking: val })
+        });
+        const d = await res.json();
+        if (d && d.ok) {
+          if (currentState) currentState.enable_opencode_tracking = val;
+          showToast(
+            val
+              ? 'OpenCode / DeepSeek telemetry tracking enabled.'
+              : 'OpenCode tracking disabled — showing Antigravity telemetry only.',
+            'success',
+            3500
+          );
+          await fetchStatus(true);
+        } else {
+          throw new Error((d && d.error) || 'unknown error');
+        }
+      } catch (e) {
+        showToast('Failed to save OpenCode setting: ' + e.message, 'error', 4000);
+        const toggle = document.getElementById('settings-opencode-toggle');
+        if (toggle) toggle.checked = !val;
+      }
+    }
+
     // Main Analytics Tab Loader
     function setOptimizerStatusBadge(el, isActive, activeLabel = 'Active', idleLabel = 'Idle') {
       if (!el) return;
@@ -711,6 +866,12 @@ let currentState = null;
       const cmCard = document.getElementById('cm-card');
       const afCard = document.getElementById('af-card');
       if (!grid || !cmCard || !afCard) return;
+
+      // Antigravity optimizer cards are irrelevant in OpenCode / Combined modes.
+      if (analyticsSource !== 'antigravity') {
+        grid.classList.add('opt-hidden');
+        return;
+      }
 
       const previewMode = new URLSearchParams(window.location.search).get('preview');
       const cm = optimizerCardState.contextMode;
@@ -1109,9 +1270,21 @@ let currentState = null;
     }
 
 async function loadAnalytics() {
-      const acc = document.getElementById('analytics-account-select').value;
+      if (analyticsSource !== 'antigravity' && !opencodeAvailable) analyticsSource = 'antigravity';
+      const accSel = document.getElementById('analytics-account-select');
+      const acc = accSel ? accSel.value : 'all';
+
+      // Keep mode controls in sync (source switcher may be hidden/unavailable).
+      _setSegmentActive('.source-btn', 'data-source', analyticsSource);
+      _toggleElHidden('oc-scope-group', analyticsSource === 'antigravity');
+      _updateOpenCodeModelSelectVisibility();
+
+      let summaryUrl = `/api/tokens/summary?range=${currentTimeRange}&account=${encodeURIComponent(acc)}&source=${analyticsSource}`;
+      if (analyticsSource !== 'antigravity') {
+        summaryUrl += `&scope=${encodeURIComponent(opencodeScope)}&model=${encodeURIComponent(opencodeModelFilter)}`;
+      }
       try {
-        const res = await fetch(`/api/tokens/summary?range=${currentTimeRange}&account=${encodeURIComponent(acc)}`);
+        const res = await fetch(summaryUrl);
         const data = await res.json();
         renderAnalyticsData(data);
       } catch (e) {
@@ -1124,60 +1297,212 @@ async function loadAnalytics() {
       // Feature 5: Load 24-Hour Productivity Data
       loadHourlyData(acc);
 
-      // Optimizer Live Stats (context-mode + agy-fast)
-      loadContextModeData();
-      loadAgyFastData();
+      // Optimizer Live Stats (context-mode + agy-fast) — Antigravity mode only.
+      if (analyticsSource === 'antigravity') {
+        loadContextModeData();
+        loadAgyFastData();
+      } else {
+        const grid = document.getElementById('opt-dual-grid');
+        if (grid) grid.classList.add('opt-hidden');
+      }
+    }
+
+    function _setKpiChrome(src) {
+      const map = {
+        antigravity: {
+          l1: 'Total Volume', b1: 'IN + OUT',
+          l2: 'Prompt Cache Hit', b2: 'FAST PATH', f2: 'Saved Bandwidth',
+          l3: 'I/O Volume Ratio', b3: 'IN / OUT',
+          l4: 'Avg Output Speed', b4: 'GEN TOK / S', f4: 'Hourly Burn'
+        },
+        opencode: {
+          l1: 'OpenCode Volume', b1: 'IN + OUT + REAS',
+          l2: 'Cache Hit Rate', b2: 'CACHED', f2: 'Cache Read',
+          l3: 'Reasoning Share', b3: 'REAS / OUT',
+          l4: 'Decode Speed', b4: 'TOK / S', f4: 'Peak Speed'
+        },
+        combined: {
+          l1: 'Combined Volume', b1: 'AGY + OC',
+          l2: 'Blended Cache Hit', b2: 'AGY + OC', f2: 'Cache Read',
+          l3: 'Offload Split', b3: 'AGY / OC',
+          l4: 'Blended Speed', b4: 'TOK / S', f4: 'API Equiv.'
+        }
+      };
+      const m = map[src] || map.antigravity;
+      const set = (id, text) => { const el = document.getElementById(id); if (el) el.innerText = text; };
+      set('kpi-1-label', m.l1); set('kpi-1-badge', m.b1);
+      set('kpi-2-label', m.l2); set('kpi-2-badge', m.b2); set('kpi-2-foot-label', m.f2);
+      set('kpi-3-label', m.l3); set('kpi-3-badge', m.b3);
+      set('kpi-4-label', m.l4); set('kpi-4-badge', m.b4); set('kpi-4-foot-label', m.f4);
+    }
+
+    function _fmtRate(v) {
+      const n = Number(v || 0);
+      return n > 0 ? n.toFixed(1) : '0.0';
+    }
+
+    function _fmtUsd(v) {
+      const n = Number(v || 0);
+      if (n >= 1000) return '$' + (n / 1000).toFixed(1) + 'k';
+      return '$' + n.toFixed(2);
+    }
+
+    function _populateOpenCodeModels(models) {
+      const sel = document.getElementById('analytics-oc-model-select');
+      if (!sel) return;
+      const list = Array.isArray(models) ? models : [];
+      const current = opencodeModelFilter || 'all';
+      sel.innerHTML = '';
+      const optAll = document.createElement('option');
+      optAll.value = 'all';
+      optAll.textContent = 'All Models';
+      sel.appendChild(optAll);
+      list.forEach(function (name) {
+        if (!name) return;
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = name;
+        sel.appendChild(opt);
+      });
+      if (current !== 'all' && list.indexOf(current) === -1) {
+        opencodeModelFilter = 'all';
+        sel.value = 'all';
+      } else {
+        sel.value = current;
+      }
     }
 
     function renderAnalyticsData(data) {
+      data = data || {};
+      let src = analyticsSource;
+      if (data.source === 'opencode' && data.enabled === false) src = 'antigravity';
+      else if (data.source === 'opencode' || data.source === 'combined') src = data.source;
+      else if (analyticsSource !== 'antigravity' && !data.source) src = 'antigravity';
+
       const tot = data.totals || {};
       const totalTokens = tot.total_tokens || 0;
       const inp = tot.total_in || 0;
       const outp = tot.total_out || 0;
+      const reasoning = tot.total_reasoning || 0;
       const cache = tot.total_cache || 0;
+      const steps = tot.total_steps || 0;
+      const sessions = tot.total_sessions || 0;
+      const burn = data.burn_rate || {};
+      const speed = data.speed || {};
+      const offload = data.offload_split || {};
 
-      // Card Totals
+      _setKpiChrome(src);
+
+      // Card Totals (shared across all sources)
       document.getElementById('stat-total-tokens').innerText = fmt(totalTokens);
-      document.getElementById('stat-turns-count').innerText = `${fmt(tot.total_steps || 0)} turns logged`;
-      document.getElementById('stat-sessions-count').innerText = fmt(tot.total_sessions || 0);
-      document.getElementById('stat-input-tokens').innerText = fmt(inp);
-      document.getElementById('stat-output-tokens').innerText = fmt(outp);
+      if (src === 'opencode' && Number(tot.gross_tokens || 0) > totalTokens) {
+        document.getElementById('stat-turns-count').innerText = `${fmt(steps)} turns · ${fmt(tot.gross_tokens)} gross`;
+      } else {
+        document.getElementById('stat-turns-count').innerText = `${fmt(steps)} turns logged`;
+      }
+      document.getElementById('stat-sessions-count').innerText = fmt(sessions);
       document.getElementById('stat-cache-tokens').innerText = fmt(cache);
 
-      // Feature 3: Cache Hit Ratio & Gauge Ring
       const cacheRatio = (inp + cache) > 0 ? ((cache / (inp + cache)) * 100) : 0;
       const cacheRatioVal = typeof tot.cache_hit_rate === 'number' ? tot.cache_hit_rate : cacheRatio;
       document.getElementById('stat-cache-ratio').innerText = `${cacheRatioVal.toFixed(1)}%`;
       document.getElementById('stat-quota-saved').innerText = `${fmt(cache)} tok`;
 
-      // Context Window Average
-      const avgCtx = tot.total_sessions > 0 ? Math.round((inp + cache) / Math.max(1, tot.total_steps || 1)) : 0;
+      const avgCtx = tot.avg_context_per_session !== undefined && tot.avg_context_per_session !== null
+        ? Number(tot.avg_context_per_session)
+        : (steps > 0 ? Math.round((inp + cache) / Math.max(1, steps)) : 0);
       document.getElementById('stat-avg-context').innerText = fmt(avgCtx);
 
-      // Input vs Output Percentages
-      const inPct = totalTokens > 0 ? ((inp / totalTokens) * 100).toFixed(1) : 0;
-      const outPct = totalTokens > 0 ? ((outp / totalTokens) * 100).toFixed(1) : 0;
-      document.getElementById('stat-input-pct').innerText = `${inPct}%`;
-      document.getElementById('stat-output-pct').innerText = `${outPct}%`;
-      document.getElementById('stat-input-bar').style.width = `${inPct}%`;
-      document.getElementById('stat-output-bar').style.width = `${outPct}%`;
+      const footLeft = document.getElementById('kpi-3-foot-left');
+      const footRight = document.getElementById('kpi-3-foot-right');
 
-      const ioRatio = outp > 0 ? (inp / outp).toFixed(1) : (inp > 0 ? 'inf' : '1.0');
-      document.getElementById('stat-io-ratio').innerText = `${ioRatio} : 1`;
+      if (src === 'antigravity') {
+        const inPct = totalTokens > 0 ? ((inp / totalTokens) * 100).toFixed(1) : 0;
+        const outPct = totalTokens > 0 ? ((outp / totalTokens) * 100).toFixed(1) : 0;
+        document.getElementById('stat-input-pct').innerText = `${inPct}%`;
+        document.getElementById('stat-output-pct').innerText = `${outPct}%`;
+        document.getElementById('stat-input-bar').style.width = `${inPct}%`;
+        document.getElementById('stat-output-bar').style.width = `${outPct}%`;
+        document.getElementById('stat-input-pct').style.color = '';
+        document.getElementById('stat-output-pct').style.color = '';
+        if (footLeft) footLeft.innerHTML = `In: <strong id="stat-input-tokens">${fmt(inp)}</strong>`;
+        if (footRight) footRight.innerHTML = `Out: <strong id="stat-output-tokens">${fmt(outp)}</strong>`;
+        const ioRatio = outp > 0 ? (inp / outp).toFixed(1) : (inp > 0 ? 'inf' : '1.0');
+        document.getElementById('stat-io-ratio').innerText = `${ioRatio} : 1`;
+      } else if (src === 'opencode') {
+        const active = reasoning + outp;
+        const reasonShare = typeof tot.reasoning_pct === 'number' ? tot.reasoning_pct : (active > 0 ? (reasoning / active) * 100 : 0);
+        const visShare = Math.max(0, 100 - reasonShare);
+        document.getElementById('stat-io-ratio').innerText = `${reasonShare.toFixed(1)}%`;
+        document.getElementById('stat-input-pct').innerText = `${reasonShare.toFixed(1)}%`;
+        document.getElementById('stat-output-pct').innerText = `${visShare.toFixed(1)}%`;
+        document.getElementById('stat-input-bar').style.width = `${Math.max(0, Math.min(100, reasonShare))}%`;
+        document.getElementById('stat-output-bar').style.width = `${Math.max(0, Math.min(100, visShare))}%`;
+        document.getElementById('stat-input-pct').style.color = 'var(--amber-text)';
+        document.getElementById('stat-output-pct').style.color = '';
+        if (footLeft) footLeft.innerHTML = `Reas: <strong id="stat-input-tokens">${fmt(reasoning)}</strong>`;
+        if (footRight) footRight.innerHTML = `Out: <strong id="stat-output-tokens">${fmt(outp)}</strong>`;
+      } else {
+        const agShare = Number(offload.ag_share_pct || 0);
+        const ocShare = Number(offload.oc_share_pct || 0);
+        document.getElementById('stat-io-ratio').innerText = `${agShare.toFixed(0)}% : ${ocShare.toFixed(0)}%`;
+        document.getElementById('stat-input-pct').innerText = `AGY ${agShare.toFixed(0)}%`;
+        document.getElementById('stat-output-pct').innerText = `OC ${ocShare.toFixed(0)}%`;
+        document.getElementById('stat-input-bar').style.width = `${Math.max(0, Math.min(100, agShare))}%`;
+        document.getElementById('stat-output-bar').style.width = `${Math.max(0, Math.min(100, ocShare))}%`;
+        document.getElementById('stat-input-pct').style.color = '';
+        document.getElementById('stat-output-pct').style.color = 'var(--sage-text)';
+        if (footLeft) footLeft.innerHTML = `AGY: <strong id="stat-input-tokens">${fmt(offload.ag_tokens || inp)}</strong>`;
+        if (footRight) footRight.innerHTML = `OC: <strong id="stat-output-tokens">${fmt(offload.oc_tokens || outp)}</strong>`;
+      }
 
-      // Burn rate velocity
-      const burn = data.burn_rate || {};
+      // Velocity / speed card
       const tpm = burn.tokens_per_min || 0;
-      const tps = burn.tokens_per_sec !== undefined ? burn.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
+      const burnTps = burn.tokens_per_sec !== undefined ? burn.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
       const hourly = burn.tokens_last_hour !== undefined ? burn.tokens_last_hour : Math.round(tpm * 60);
+      const decodeTps = speed.decode_tok_s !== undefined ? speed.decode_tok_s : burnTps;
+      const peakTps = speed.peak_tok_s !== undefined ? speed.peak_tok_s : decodeTps;
 
-      document.getElementById('top-burn-rate').innerText = `${tps} tok/s (${fmt(tpm)}/m)`;
+      const headTps = src === 'antigravity' ? burnTps : decodeTps;
+      document.getElementById('top-burn-rate').innerText = `${_fmtRate(headTps)} tok/s (${fmt(tpm)}/m)`;
       const statTps = document.getElementById('stat-tokens-per-sec');
-      if (statTps) statTps.innerText = `${tps} tok/s`;
+      if (statTps) statTps.innerText = `${_fmtRate(headTps)} tok/s`;
       const statTpm = document.getElementById('stat-tokens-per-min');
-      if (statTpm) statTpm.innerText = `${fmt(tpm)} tok/min total burn`;
+      if (statTpm) {
+        if (src === 'opencode') {
+          statTpm.innerText = `median ${_fmtRate(speed.median_tok_s)} · peak ${_fmtRate(peakTps)} tok/s`;
+        } else if (src === 'combined') {
+          statTpm.innerText = `${fmt(hourly)} tok last hour`;
+        } else {
+          statTpm.innerText = `${fmt(tpm)} tok/min total burn`;
+        }
+      }
       const statHourly = document.getElementById('stat-hourly-burn');
-      if (statHourly) statHourly.innerText = `${fmt(hourly)} tok/h`;
+      if (statHourly) {
+        if (src === 'opencode') statHourly.innerText = `${_fmtRate(peakTps)} tok/s`;
+        else if (src === 'combined') statHourly.innerText = _fmtUsd(tot.api_equiv_usd || 0);
+        else statHourly.innerText = `${fmt(hourly)} tok/h`;
+      }
+
+      // Model selector population for OpenCode
+      if (Array.isArray(data.available_models)) _populateOpenCodeModels(data.available_models);
+
+      // Telemetry panels visibility
+      const ocGrid = document.getElementById('oc-telemetry-grid');
+      if (ocGrid) {
+        if (src === 'opencode') ocGrid.classList.remove('opt-hidden');
+        else ocGrid.classList.add('opt-hidden');
+      }
+      const combCard = document.getElementById('combined-offload-card');
+      if (combCard) {
+        if (src === 'combined') combCard.classList.remove('hidden');
+        else combCard.classList.add('hidden');
+      }
+      const optGrid = document.getElementById('opt-dual-grid');
+      if (optGrid && src !== 'antigravity') optGrid.classList.add('opt-hidden');
+
+      if (src === 'opencode') renderOpenCodeTelemetry(data);
+      if (src === 'combined') renderCombinedOffload(data);
 
       // Timeline & Model Split & Events
       renderSvgChart(data.timeline || []);
@@ -1185,20 +1510,143 @@ async function loadAnalytics() {
       renderEventsTable(data.recent_events || []);
     }
 
+    function renderOpenCodeTelemetry(data) {
+      if (!data) return;
+      const tot = data.totals || {};
+      const sp = data.speed || {};
+      const rel = data.reliability || {};
+      const tools = data.tools || {};
+      const setTxt = (id, text) => { const el = document.getElementById(id); if (el) el.innerText = text; };
+
+      const decode = Number(sp.decode_tok_s || 0);
+      const peak = Number(sp.peak_tok_s || 0);
+      const median = Number(sp.median_tok_s || 0);
+      const ttft50 = Number(sp.ttft_p50_sec || 0);
+      const ttft95 = Number(sp.ttft_p95_sec || 0);
+      const ttftAvg = Number(sp.ttft_avg_sec || 0);
+      const reasoning = Number(tot.total_reasoning || 0);
+      const outp = Number(tot.total_out || 0);
+
+      setTxt('oc-peak-tps-badge', 'Peak: ' + _fmtRate(peak) + ' tok/s');
+      setTxt('oc-reliability-badge', (Number(rel.success_rate_pct || 0)).toFixed(1) + '% success');
+      setTxt('oc-decode-tps', _fmtRate(decode) + ' tok/s');
+      setTxt('oc-ttft-p50', ttft50 > 0 ? ttft50.toFixed(2) + ' s' : '-- s');
+      setTxt('oc-reasoning-pct', (Number(tot.reasoning_pct || 0)).toFixed(1) + '%');
+      setTxt('oc-api-value', _fmtUsd(tot.api_equiv_usd || tot.estimated_cost_usd || 0));
+
+      const active = reasoning + outp;
+      const reasonShare = active > 0 ? (reasoning / active) * 100 : 0;
+      const reasonBar = document.getElementById('oc-reason-bar');
+      const visBar = document.getElementById('oc-vis-bar');
+      if (reasonBar) reasonBar.style.width = `${Math.max(0, Math.min(100, reasonShare))}%`;
+      if (visBar) visBar.style.width = `${Math.max(0, Math.min(100, 100 - reasonShare))}%`;
+      setTxt('oc-reason-tokens-lbl', `${fmt(reasoning)} reas`);
+      setTxt('oc-vis-tokens-lbl', `${fmt(outp)} out`);
+
+      const ttftDetail = document.getElementById('oc-ttft-detail');
+      if (ttftDetail) {
+        ttftDetail.innerText = `TTFT p50 ${ttft50.toFixed(2)}s · p95 ${ttft95.toFixed(2)}s · avg ${ttftAvg.toFixed(2)}s`;
+      }
+      const relDetail = document.getElementById('oc-reliability-detail');
+      if (relDetail) {
+        relDetail.innerText = `${fmt(rel.total_turns || 0)} turns · ${fmt(rel.error_turns || 0)} errors · ${(Number(rel.error_rate_pct || 0)).toFixed(1)}% err`;
+      }
+
+      const workers = (opencodeStatus && Number(opencodeStatus.active_workers)) || 0;
+      const workerBadge = document.getElementById('oc-workers-status-badge');
+      if (workerBadge) {
+        workerBadge.innerHTML = `<span class="status-dot w-1.5 h-1.5 shrink-0" style="background-color: ${workers > 0 ? 'var(--sage-text)' : 'var(--text-muted)'}; border-radius: 1px;" aria-hidden="true"></span><span>${workers > 0 ? workers + ' Live' : 'Idle'}</span>`;
+        workerBadge.className = workers > 0 ? 'swiss-badge swiss-badge-sage gap-1' : 'swiss-badge gap-1';
+      }
+      const avgMs = Number(tools.avg_ms || 0);
+      setTxt('oc-tool-avg-ms-badge', avgMs > 0 ? Math.round(avgMs) + ' ms avg' : '-- ms');
+      setTxt('oc-tool-calls', fmt(tools.total_calls || 0));
+      setTxt('oc-swarm-count', fmt(tot.swarm_sessions || tot.total_sessions || 0));
+      setTxt('oc-tool-errors', fmt(tools.error_calls || 0));
+
+      const toolList = Array.isArray(tools.by_tool) ? tools.by_tool.slice(0, 6) : [];
+      const toolsDetail = document.getElementById('oc-tools-detail');
+      if (toolsDetail) {
+        if (toolList.length) {
+          toolsDetail.innerHTML = toolList.map(function (t) {
+            const ms = Number(t.avg_ms || 0);
+            const msTag = ms >= 1000 ? ` (${(ms / 1000).toFixed(1)}s)` : (ms > 0 ? ` (${Math.round(ms)}ms)` : '');
+            return _escHtml(t.tool || 'tool') + ' ×' + fmt(t.calls || 0) + msTag;
+          }).join(' · ');
+        } else {
+          toolsDetail.innerText = 'No tool calls logged';
+        }
+      }
+      setTxt('oc-cache-saved-detail', 'Cache saved ' + _fmtUsd(tot.cache_saved_usd || 0));
+
+      const daily = Array.isArray(data.daily_workers) ? data.daily_workers : [];
+      renderOptimizerActivityDaily({
+        daily: daily,
+        total_days: daily.length,
+        active_days: data.daily_active_days || 0,
+        peak_day: data.daily_peak_day
+      }, {
+        containerId: 'oc-daily-bars',
+        titleId: null,
+        activeId: 'oc-active-days-label',
+        peakId: 'oc-peak-day-badge',
+        dayTitle: 'Worker Activity by Day',
+        monthTitle: 'Worker Activity by Month',
+        emptyText: 'No OpenCode worker activity yet',
+        secondaryField: 'tokens',
+        tertiaryField: 'turns',
+        barPeak: 'cm-bar-peak',
+        barActive: 'cm-bar-active',
+        barIdle: 'cm-bar-idle',
+        barEmpty: 'cm-bar-empty',
+        renderTooltip: function (title, calls, tipSub, item) {
+          return `<div class="font-bold swiss-text-primary">${title}</div>`
+            + `<div class="swiss-text-sage font-semibold">${fmt(calls)} calls <span class="swiss-text-muted font-normal">(${tipSub})</span></div>`
+            + `<div class="swiss-text-secondary text-[9px]">${fmt(item.secMetric)} tok · ${fmt(item.terMetric)} turns</div>`;
+        }
+      });
+    }
+
+    function renderCombinedOffload(data) {
+      if (!data) return;
+      const os = data.offload_split || {};
+      const setTxt = (id, text) => { const el = document.getElementById(id); if (el) el.innerText = text; };
+      const agShare = Number(os.ag_share_pct || 0);
+      const ocShare = Number(os.oc_share_pct || 0);
+
+      setTxt('comb-ag-share-badge', 'AGY ' + agShare.toFixed(0) + '%');
+      setTxt('comb-oc-share-badge', 'OC ' + ocShare.toFixed(0) + '%');
+      const agBar = document.getElementById('comb-ag-bar');
+      const ocBar = document.getElementById('comb-oc-bar');
+      if (agBar) agBar.style.width = `${Math.max(0, Math.min(100, agShare))}%`;
+      if (ocBar) ocBar.style.width = `${Math.max(0, Math.min(100, ocShare))}%`;
+
+      setTxt('comb-volume-split', `${fmt(os.ag_tokens || 0)} / ${fmt(os.oc_tokens || 0)}`);
+      setTxt('comb-turns-split', `${fmt(os.ag_turns || 0)} / ${fmt(os.oc_turns || 0)}`);
+      setTxt('comb-cache-split', `${_fmtRate(os.ag_cache_rate)}% / ${_fmtRate(os.oc_cache_rate)}%`);
+      setTxt('comb-speed-split', `${_fmtRate(os.ag_tok_s)} / ${_fmtRate(os.oc_tok_s)} tok/s`);
+    }
+
+
     // Feature 1: 52-Week GitHub-style Activity Heatmap
     async function loadHeatmapData(acc, force=false) {
       const targetAcc = acc || 'all';
+      const cacheKey = analyticsSource + '|' + targetAcc + '|' + opencodeScope + '|' + opencodeModelFilter;
       const now = Date.now();
-      if (!force && cachedHeatmapData && cachedHeatmapAccount === targetAcc && (now - cachedHeatmapAt < 30000)) {
+      if (!force && cachedHeatmapData && cachedHeatmapAccount === cacheKey && (now - cachedHeatmapAt < 30000)) {
         return;
       }
       try {
-        const res = await fetch(`/api/tokens/heatmap?account=${encodeURIComponent(targetAcc)}`);
+        let url = `/api/tokens/heatmap?account=${encodeURIComponent(targetAcc)}&source=${analyticsSource}`;
+        if (analyticsSource !== 'antigravity') {
+          url += `&scope=${encodeURIComponent(opencodeScope)}&model=${encodeURIComponent(opencodeModelFilter)}`;
+        }
+        const res = await fetch(url);
         let data = await res.json();
         if (data && data.heatmap) data = data.heatmap;
         if (data && data.days) data = data.days;
         cachedHeatmapData = Array.isArray(data) ? data : [];
-        cachedHeatmapAccount = targetAcc;
+        cachedHeatmapAccount = cacheKey;
         cachedHeatmapAt = Date.now();
         renderHeatmapGrid(cachedHeatmapData);
       } catch (e) {
@@ -1378,18 +1826,23 @@ async function loadAnalytics() {
       const tok = day.total_tokens || 0;
       const inp = day.input_tokens || 0;
       const outp = day.output_tokens || 0;
+      const reas = day.reasoning_tokens || 0;
       const turns = day.turns || 0;
-      const model = day.top_model || 'None';
+      const model = _escHtml(day.top_model || 'None');
+      const cacheRate = Number(day.cache_hit_rate || 0);
+      const decode = Number(day.decode_tok_s || 0);
+      const hasExtras = reas > 0 || cacheRate > 0 || decode > 0;
 
       tip.innerHTML = `
         <div class="swiss-text-primary font-semibold text-xs border-b border-hairline pb-1 mb-1">${day.date}</div>
         <div class="swiss-text-primary font-bold">${fmt(tok)} tokens <span class="swiss-text-muted font-normal">(${fmt(turns)} turns)</span></div>
-        <div class="swiss-text-secondary text-[10px]">In: ${fmt(inp)} • Out: ${fmt(outp)}</div>
+        <div class="swiss-text-secondary text-[10px]">In: ${fmt(inp)} • Out: ${fmt(outp)}${reas > 0 ? ` • Reas: ${fmt(reas)}` : ''}</div>
+        ${hasExtras ? `<div class="swiss-text-sage text-[10px]">${cacheRate > 0 ? cacheRate.toFixed(1) + '% cache' : ''}${cacheRate > 0 && decode > 0 ? ' · ' : ''}${decode > 0 ? decode.toFixed(1) + ' tok/s' : ''}</div>` : ''}
         <div class="swiss-text-muted text-[10px] truncate max-w-[170px]">Top: <span class="swiss-text-primary">${model}</span></div>
       `;
 
       const tipWidth = 190;
-      const tipHeight = 78;
+      const tipHeight = hasExtras ? 96 : 78;
       let left = rect.left + (rect.width / 2) - (tipWidth / 2);
       let top = rect.top - tipHeight - 10;
 
@@ -1416,7 +1869,11 @@ async function loadAnalytics() {
     // Feature 5: 24-Hour Productivity Radar / Hourly Chart
     async function loadHourlyData(acc) {
       try {
-        const res = await fetch(`/api/tokens/hourly?account=${encodeURIComponent(acc || 'all')}&range=${currentTimeRange}`);
+        let url = `/api/tokens/hourly?account=${encodeURIComponent(acc || 'all')}&range=${currentTimeRange}&source=${analyticsSource}`;
+        if (analyticsSource !== 'antigravity') {
+          url += `&scope=${encodeURIComponent(opencodeScope)}&model=${encodeURIComponent(opencodeModelFilter)}`;
+        }
+        const res = await fetch(url);
         let data = await res.json();
         if (data && data.hourly) data = data.hourly;
         cachedHourlyData = Array.isArray(data) ? data : [];
@@ -1660,13 +2117,23 @@ async function loadAnalytics() {
         const isTop = idx === 0;
         const pctLabel = roundPct >= 1 ? `${roundPct}%` : (exactPct >= 0.05 ? `${exactPct.toFixed(1)}%` : '<0.1%');
         const barWidth = Math.max(exactPct > 0 ? 1 : 0, Math.min(100, exactPct));
+        const modelLabel = _escHtml(m.model || 'Unknown');
+        let srcTag = '';
+        if (m.source === 'opencode') srcTag = '<span class="oc-source-pill oc-source-pill-oc">OC</span>';
+        else if (m.source === 'antigravity') srcTag = '<span class="oc-source-pill oc-source-pill-ag">AGY</span>';
+        const metaBits = [];
+        if (Number(m.reasoning_tokens || 0) > 0) metaBits.push(`${fmt(m.reasoning_tokens)} reas`);
+        if (Number(m.cache_hit_rate || 0) > 0) metaBits.push(`${Number(m.cache_hit_rate).toFixed(1)}% cache`);
+        if (Number(m.decode_tok_s || 0) > 0) metaBits.push(`${Number(m.decode_tok_s).toFixed(1)} tok/s`);
+        const metaText = metaBits.join(' · ');
         const div = document.createElement('div');
         div.className = 'space-y-1.5';
         div.innerHTML = `
           <div class="flex items-center justify-between text-xs gap-2">
-            <span class="font-mono ${isTop ? 'swiss-text-primary font-semibold' : 'swiss-text-secondary'} truncate max-w-[160px]" title="${m.model}">${m.model}</span>
+            <span class="font-mono ${isTop ? 'swiss-text-primary font-semibold' : 'swiss-text-secondary'} truncate max-w-[160px]" title="${modelLabel}">${modelLabel}${srcTag}</span>
             <span class="font-mono ${isTop ? 'swiss-text-primary font-semibold' : 'swiss-text-muted'} whitespace-nowrap">${fmt(m.total_tokens)} (${pctLabel})</span>
           </div>
+          ${metaText ? `<div class="text-[9px] font-mono swiss-text-muted truncate">${_escHtml(metaText)}</div>` : ''}
           <div class="swiss-model-track">
             <div class="${isTop ? 'swiss-model-fill-top' : 'swiss-model-fill-rest'}" style="width: ${barWidth}%"></div>
           </div>
@@ -1689,35 +2156,90 @@ async function loadAnalytics() {
       list.appendChild(frag);
     }
 
+    function setTokenEventsHeader(srcOverride) {
+      const thead = document.getElementById('token-events-thead');
+      if (!thead) return;
+      const src = srcOverride || analyticsSource;
+      if (src === 'antigravity') {
+        thead.innerHTML = '<tr>'
+          + '<th>Time</th>'
+          + '<th>Model</th>'
+          + '<th class="text-right">In</th>'
+          + '<th class="text-right">Out</th>'
+          + '<th class="text-right">Cache</th>'
+          + '<th class="text-right swiss-text-primary">Total</th>'
+          + '</tr>';
+      } else {
+        thead.innerHTML = '<tr>'
+          + '<th>Time</th>'
+          + '<th>Model</th>'
+          + '<th class="text-right">In</th>'
+          + '<th class="text-right">Out / Reas</th>'
+          + '<th class="text-right">Cache</th>'
+          + '<th class="text-right">Speed</th>'
+          + '<th class="text-right">TTFT</th>'
+          + '<th class="text-right swiss-text-primary">Total</th>'
+          + '</tr>';
+      }
+    }
+
     function renderEventsTable(events) {
       const tbody = document.getElementById('token-events-tbody');
+      if (!tbody) return;
+      const src = analyticsSource;
+      setTokenEventsHeader(src);
+      const extended = src !== 'antigravity';
       tbody.innerHTML = '';
-      if (!events.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="py-3 text-center swiss-text-muted">No recent events found.</td></tr>';
+      const list = Array.isArray(events) ? events : [];
+      if (!list.length) {
+        tbody.innerHTML = `<tr><td colspan="${extended ? 8 : 6}" class="py-3 text-center swiss-text-muted">No recent events found.</td></tr>`;
         return;
       }
       const frag = document.createDocumentFragment();
-      events.slice(0, 50).forEach(ev => {
+      list.slice(0, 60).forEach(ev => {
         const tr = document.createElement('tr');
         let timeStr = '--';
         if (ev.created_at) {
           try {
             const dt = new Date(ev.created_at);
             timeStr = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-          } catch(e) {
-            timeStr = ev.created_at.slice(11, 19);
+          } catch (e) {
+            timeStr = String(ev.created_at).slice(11, 19);
           }
         }
         const cacheVal = ev.cache_read_tokens || 0;
         const cacheClass = cacheVal > 0 ? 'swiss-text-accent font-semibold' : 'swiss-text-muted';
-        tr.innerHTML = `
-          <td class="swiss-text-muted whitespace-nowrap">${ev.day ? ev.day.slice(5) : ''} ${timeStr}</td>
-          <td class="swiss-text-secondary truncate max-w-[130px]" title="${ev.model}">${ev.model}</td>
-          <td class="text-right swiss-text-secondary">${fmt(ev.input_tokens)}</td>
-          <td class="text-right swiss-text-secondary">${fmt(ev.output_tokens)}</td>
-          <td class="text-right ${cacheClass}">${fmt(cacheVal)}</td>
-          <td class="text-right font-bold swiss-text-primary">${fmt(ev.total_tokens)}</td>
-        `;
+        const modelLabel = _escHtml(ev.model || 'Unknown');
+        let srcPill = '';
+        if (ev.source === 'opencode') srcPill = '<span class="oc-source-pill oc-source-pill-oc">OC</span>';
+        else if (ev.source === 'antigravity') srcPill = '<span class="oc-source-pill oc-source-pill-ag">AGY</span>';
+        if (!extended) {
+          tr.innerHTML = `
+            <td class="swiss-text-muted whitespace-nowrap">${ev.day ? String(ev.day).slice(5) : ''} ${timeStr}</td>
+            <td class="swiss-text-secondary truncate max-w-[130px]" title="${modelLabel}">${modelLabel}</td>
+            <td class="text-right swiss-text-secondary">${fmt(ev.input_tokens)}</td>
+            <td class="text-right swiss-text-secondary">${fmt(ev.output_tokens)}</td>
+            <td class="text-right ${cacheClass}">${fmt(cacheVal)}</td>
+            <td class="text-right font-bold swiss-text-primary">${fmt(ev.total_tokens)}</td>
+          `;
+        } else {
+          const reas = Number(ev.reasoning_tokens || 0);
+          const spd = Number(ev.decode_tok_s || 0);
+          const ttft = Number(ev.ttft_sec || 0);
+          const outCell = reas > 0
+            ? `${fmt(ev.output_tokens)} <span class="swiss-text-muted">/ ${fmt(reas)}</span>`
+            : fmt(ev.output_tokens);
+          tr.innerHTML = `
+            <td class="swiss-text-muted whitespace-nowrap">${ev.day ? String(ev.day).slice(5) : ''} ${timeStr}</td>
+            <td class="swiss-text-secondary truncate max-w-[130px]" title="${modelLabel}">${modelLabel}${srcPill}</td>
+            <td class="text-right swiss-text-secondary">${fmt(ev.input_tokens)}</td>
+            <td class="text-right swiss-text-secondary whitespace-nowrap">${outCell}</td>
+            <td class="text-right ${cacheClass}">${fmt(cacheVal)}</td>
+            <td class="text-right swiss-text-sage whitespace-nowrap">${spd > 0 ? spd.toFixed(1) + ' t/s' : '--'}</td>
+            <td class="text-right swiss-text-muted whitespace-nowrap">${ttft > 0 ? ttft.toFixed(2) + 's' : '--'}</td>
+            <td class="text-right font-bold swiss-text-primary">${fmt(ev.total_tokens)}</td>
+          `;
+        }
         frag.appendChild(tr);
       });
       tbody.appendChild(frag);
@@ -1726,14 +2248,17 @@ async function loadAnalytics() {
     function exportTokenData(format) {
       const sel = document.getElementById('analytics-account-select');
       const acc = sel ? sel.value : 'all';
-      const url = `/api/tokens/export?format=${format}&range=${currentTimeRange}&account=${encodeURIComponent(acc)}`;
+      let url = `/api/tokens/export?format=${format}&range=${currentTimeRange}&account=${encodeURIComponent(acc)}&source=${analyticsSource}`;
+      if (analyticsSource !== 'antigravity') {
+        url += `&scope=${encodeURIComponent(opencodeScope)}&model=${encodeURIComponent(opencodeModelFilter)}`;
+      }
       const a = document.createElement('a');
       a.href = url;
       a.download = '';
       document.body.appendChild(a);
       a.click();
       a.remove();
-      showToast(`Preparing ${format.toUpperCase()} export...`, 'info', 2500);
+      showToast(`Preparing ${format.toUpperCase()} export (${analyticsSource})...`, 'info', 2500);
     }
 
     // ==========================================
@@ -1742,7 +2267,11 @@ async function loadAnalytics() {
     async function loadFleetSessions(forceNotice=false) {
       try {
         const inc = hideSubagentsFilter ? '0' : '1';
-        const res = await fetch(`/api/sessions/recent?limit=25&include_subagents=${inc}`);
+        let url = `/api/sessions/recent?limit=30&include_subagents=${inc}&source=${sessionsSource}`;
+        if (sessionsSource !== 'antigravity') {
+          url += `&scope=${encodeURIComponent(sessionsOpencodeScope)}`;
+        }
+        const res = await fetch(url);
         let sessions = await res.json();
         if (sessions && sessions.sessions) sessions = sessions.sessions;
         cachedSessionsList = Array.isArray(sessions) ? sessions : [];
@@ -1760,7 +2289,7 @@ async function loadAnalytics() {
           const titleElem = document.getElementById('session-title-display');
           if (titleElem) titleElem.innerText = 'No Active Sessions';
           document.getElementById('session-selected-id').innerText = 'No sessions found in history';
-          document.getElementById('session-turns-tbody').innerHTML = '<tr><td colspan="9" class="py-8 text-center text-gray-500">No session turns recorded.</td></tr>';
+          document.getElementById('session-turns-tbody').innerHTML = '<tr><td colspan="10" class="py-8 text-center text-gray-500">No session turns recorded.</td></tr>';
         }
 
         if (forceNotice) showToast(`Fleet updated (${cachedSessionsList.length} sessions detected)`, 'info', 2500);
@@ -1785,18 +2314,28 @@ async function loadAnalytics() {
       loadFleetSessions();
     }
 
+    function formatContextLimit(n) {
+      const v = Number(n || 0);
+      if (v >= 1000000) return (v / 1000000).toFixed(v % 1000000 === 0 ? 0 : 1) + 'M';
+      if (v >= 1000) return Math.round(v / 1000) + 'k';
+      return String(v);
+    }
+
     function getContextStatus(s) {
-      if (!s) return { tag: 'OK', dotColor: 'var(--sage-text)', status: 'Optimal', pct: 0, textClass: 'swiss-text-sage' };
+      if (!s) return { tag: 'OK', dotColor: 'var(--sage-text)', status: 'Optimal', pct: 0, textClass: 'swiss-text-sage', limit: 512000, limitLabel: '512k' };
       const modelStr = (s.model || '').toLowerCase();
       let maxContextLimit = 512000; // Antigravity doubled auto-compaction ceiling (512k tokens)
       if (modelStr.includes('claude')) {
         maxContextLimit = 160000;
       }
-      const currentContext = s.max_context_tokens || s.avg_context_tokens || 0;
-      const pct = Math.min(100, (currentContext / maxContextLimit) * 100);
-      if (pct >= 85) return { tag: 'HIGH', dotColor: 'var(--accent)', status: 'Near Compaction', pct: pct, textClass: 'swiss-text-accent' };
-      if (pct >= 60) return { tag: 'MED', dotColor: 'var(--amber-text)', status: 'Elevated', pct: pct, textClass: 'text-amber-300' };
-      return { tag: 'OK', dotColor: 'var(--sage-text)', status: 'Optimal', pct: pct, textClass: 'swiss-text-sage' };
+      const declared = Number(s.context_limit || 0);
+      if (declared > 0) maxContextLimit = declared;
+      const currentContext = Number(s.max_context_tokens || s.avg_context_tokens || 0);
+      const pct = maxContextLimit > 0 ? Math.min(100, (currentContext / maxContextLimit) * 100) : 0;
+      const limitLabel = formatContextLimit(maxContextLimit);
+      if (pct >= 85) return { tag: 'HIGH', dotColor: 'var(--accent)', status: 'Near Compaction', pct: pct, textClass: 'swiss-text-accent', limit: maxContextLimit, limitLabel: limitLabel };
+      if (pct >= 60) return { tag: 'MED', dotColor: 'var(--amber-text)', status: 'Elevated', pct: pct, textClass: 'text-amber-300', limit: maxContextLimit, limitLabel: limitLabel };
+      return { tag: 'OK', dotColor: 'var(--sage-text)', status: 'Optimal', pct: pct, textClass: 'swiss-text-sage', limit: maxContextLimit, limitLabel: limitLabel };
     }
 
     function populateSessionDropdown(sessions) {
@@ -1834,8 +2373,10 @@ async function loadAnalytics() {
           const turns = s.total_turns || 0;
           const st = getContextStatus(s);
           const compText = s.compactions > 0 ? ` • ${s.compactions} ${s.compactions === 1 ? 'compact' : 'compacts'}` : '';
-          opt.innerText = `[${st.tag}] ${title} • ${turns} turns${compText}`;
-          opt.title = `${title}\nContext Load: ${st.pct.toFixed(1)}% (${st.status})\nCapacity: 512k Compaction Limit\nCompactions: ${s.compactions || 0}\nTurns: ${turns}\nID: ${s.session_id}`;
+          const srcTag = s.source === 'opencode' ? '[OC] ' : (s.source === 'antigravity' ? '[AGY] ' : '');
+          const speedText = Number(s.decode_tok_s || 0) > 0 ? ` • ${Number(s.decode_tok_s).toFixed(1)} t/s` : '';
+          opt.innerText = `${srcTag}[${st.tag}] ${title} • ${turns} turns${speedText}${compText}`;
+          opt.title = `${title}\nSource: ${s.source || 'antigravity'}\nContext Load: ${st.pct.toFixed(1)}% (${st.status})\nCapacity: ${st.limitLabel} Limit\nCompactions: ${s.compactions || 0}\nTurns: ${turns}\nID: ${s.session_id}`;
           if (s.session_id === selectedSessionId) opt.selected = true;
           groupMain.appendChild(opt);
         });
@@ -1852,8 +2393,9 @@ async function loadAnalytics() {
           const turns = s.total_turns || 0;
           const st = getContextStatus(s);
           const compText = s.compactions > 0 ? ` • ${s.compactions}c` : '';
-          opt.innerText = `[${st.tag}] ↳ ${title} • ${turns} turns${compText}`;
-          opt.title = `${title}\nContext Load: ${st.pct.toFixed(1)}% (${st.status})\nCapacity: 512k Compaction Limit\nCompactions: ${s.compactions || 0}\nTurns: ${turns}\nID: ${s.session_id}`;
+          const srcTag = s.source === 'opencode' ? '[OC] ' : (s.source === 'antigravity' ? '[AGY] ' : '');
+          opt.innerText = `${srcTag}[${st.tag}] ↳ ${title} • ${turns} turns${compText}`;
+          opt.title = `${title}\nSource: ${s.source || 'antigravity'}\nContext Load: ${st.pct.toFixed(1)}% (${st.status})\nCapacity: ${st.limitLabel} Limit\nCompactions: ${s.compactions || 0}\nTurns: ${turns}\nID: ${s.session_id}`;
           if (s.session_id === selectedSessionId) opt.selected = true;
           groupSub.appendChild(opt);
         });
@@ -1907,15 +2449,19 @@ async function loadAnalytics() {
     function renderActiveSessionCard(s) {
       if (!s) return;
       const st = getContextStatus(s);
+      const isOc = s.source === 'opencode';
       const titleElem = document.getElementById('session-title-display');
       if (titleElem) {
-        titleElem.innerHTML = `<span class="swiss-dot-inline" style="background-color: ${st.dotColor};" aria-hidden="true"></span><span>${s.title || s.session_id}</span>`;
+        titleElem.innerHTML = `<span class="swiss-dot-inline" style="background-color: ${st.dotColor};" aria-hidden="true"></span><span>${_escHtml(s.title || s.session_id || 'Session')}</span>`;
       }
       document.getElementById('session-selected-id').innerText = s.session_id;
 
       const subBadge = document.getElementById('session-subagent-badge');
       if (subBadge) {
-        if (s.is_subagent) {
+        if (isOc && s.is_swarm) {
+          subBadge.classList.remove('hidden');
+          subBadge.innerText = 'Swarm Worker';
+        } else if (s.is_subagent) {
           subBadge.classList.remove('hidden');
           subBadge.innerText = s.agent_name ? `Subagent: ${s.agent_name}` : 'Subagent';
         } else {
@@ -1923,16 +2469,44 @@ async function loadAnalytics() {
         }
       }
 
-      // Feature: Compaction tracker badge & card indicator
+      // Source + worker status badge
+      const srcBadge = document.getElementById('session-source-badge');
+      if (srcBadge) {
+        const statusRaw = String(s.status || '').toLowerCase();
+        let statusLabel = '';
+        if (statusRaw === 'running' || statusRaw === 'active') statusLabel = 'Running';
+        else if (statusRaw === 'failed' || statusRaw === 'error') statusLabel = 'Failed';
+        else if (statusRaw === 'succeeded' || statusRaw === 'completed' || statusRaw === 'done') statusLabel = 'Succeeded';
+        const srcLabel = isOc ? 'OpenCode' : (s.source === 'antigravity' ? 'Antigravity' : (s.source || 'Antigravity'));
+        srcBadge.innerText = statusLabel ? `${srcLabel} · ${statusLabel}` : srcLabel;
+        if (isOc) {
+          const isErr = (statusRaw === 'failed' || statusRaw === 'error');
+          srcBadge.className = 'swiss-badge ' + (isErr ? 'swiss-badge-accent' : (statusLabel === 'Running' ? 'swiss-badge-sage' : '')) + ' oc-source-pill-oc';
+        } else {
+          srcBadge.className = 'swiss-badge oc-source-pill-ag';
+        }
+        srcBadge.classList.remove('hidden');
+      }
+
+      // Feature: Compaction tracker badge & card indicator (Antigravity only)
       const compCount = s.compactions || 0;
       const compTextEl = document.getElementById('session-compaction-text');
       const compBadgeEl = document.getElementById('session-compaction-badge');
       const compPillEl = document.getElementById('session-compaction-count-pill');
       const compLabel = `${compCount} ${compCount === 1 ? 'Compaction' : 'Compactions'}`;
       if (compTextEl) compTextEl.innerText = compLabel;
-      if (compPillEl) compPillEl.innerText = compLabel;
+      if (compPillEl) {
+        if (isOc) {
+          const spd = Number(s.decode_tok_s || 0);
+          compPillEl.innerText = spd > 0 ? `${spd.toFixed(1)} tok/s` : `${fmt(s.tool_calls || 0)} tools`;
+        } else {
+          compPillEl.innerText = compLabel;
+        }
+      }
       if (compBadgeEl) {
-        if (compCount > 0) {
+        if (isOc) {
+          compBadgeEl.className = 'hidden swiss-badge gap-1';
+        } else if (compCount > 0) {
           compBadgeEl.className = 'swiss-badge swiss-badge-accent gap-1';
         } else {
           compBadgeEl.className = 'swiss-badge gap-1';
@@ -1940,27 +2514,30 @@ async function loadAnalytics() {
       }
 
       document.getElementById('session-turn-count').innerText = `${fmt(s.total_turns || 0)} turns`;
-      document.getElementById('session-account-pill').innerText = `Account: ${s.account || 'default'} • ${s.model || 'Gemini 3.8 Flash'}`;
-
-      // Feature 3: Context Window Token Gauge (Antigravity Desktop auto-compaction ceiling)
-      const modelStr = (s.model || '').toLowerCase();
-      let maxContextLimit = 512000; // Antigravity doubled auto-compaction ceiling (512k tokens)
-      let ceilingText = '512k';
-
-      if (modelStr.includes('claude')) {
-        maxContextLimit = 160000;
-        ceilingText = '160k';
+      const modelLabel = s.model || (isOc ? 'DeepSeek' : 'Gemini');
+      const projectLabel = s.project_name ? ` • ${s.project_name}` : '';
+      const speedLabel = Number(s.decode_tok_s || 0) > 0 ? ` • ${Number(s.decode_tok_s).toFixed(1)} tok/s` : '';
+      if (isOc) {
+        const prov = s.provider || s.account || 'opencode';
+        document.getElementById('session-account-pill').innerText = `${prov} • ${modelLabel}${projectLabel}${speedLabel}`;
+      } else {
+        document.getElementById('session-account-pill').innerText = `Account: ${s.account || 'default'} • ${modelLabel}`;
       }
+      document.getElementById('session-account-pill').title = s.directory || s.account || '';
+
+      // Context Window Token Gauge (declared OpenCode limit or Antigravity ceiling)
+      const maxContextLimit = st.limit;
+      const ceilingText = st.limitLabel;
 
       const limitLabelEl = document.getElementById('session-context-limit-label');
-      const currentContext = s.max_context_tokens || s.avg_context_tokens || 0;
-      const ctxPct = Math.min(100, Math.max(0.1, (currentContext / maxContextLimit) * 100));
+      const currentContext = Number(s.max_context_tokens || s.avg_context_tokens || 0);
+      const ctxPct = Math.min(100, Math.max(0.1, maxContextLimit > 0 ? (currentContext / maxContextLimit) * 100 : 0));
       const headroom = Math.max(0, maxContextLimit - currentContext);
 
       if (limitLabelEl) limitLabelEl.innerText = `${fmt(headroom)} headroom (${ceilingText} limit)`;
 
       document.getElementById('session-context-val').innerText = fmt(currentContext);
-      
+
       const statusText = ctxPct < 60 ? 'Optimal' : ctxPct < 85 ? 'Elevated' : 'Near Compaction';
       const pctColor = ctxPct < 60 ? 'swiss-text-primary' : ctxPct < 85 ? 'text-amber-300' : 'swiss-text-accent';
       const pctEl = document.getElementById('session-context-pct');
@@ -1968,7 +2545,7 @@ async function loadAnalytics() {
         pctEl.className = `font-mono text-[10.5px] ${pctColor} font-bold`;
         pctEl.innerText = `${ctxPct.toFixed(1)}% of ${ceilingText} (${statusText})`;
       }
-      
+
       const bar = document.getElementById('session-context-bar');
       if (bar) {
         bar.style.width = `${Math.max(1.5, ctxPct)}%`;
@@ -1976,11 +2553,27 @@ async function loadAnalytics() {
       }
 
       // Cache percentage for session
-      const inp = s.input_tokens || 0;
-      const cache = s.cache_tokens || 0;
-      const cachePct = (inp + cache) > 0 ? ((cache / (inp + cache)) * 100) : 0;
+      const inp = Number(s.input_tokens || 0);
+      const cache = Number(s.cache_tokens || 0);
+      const cachePct = typeof s.cache_hit_rate === 'number'
+        ? Number(s.cache_hit_rate)
+        : ((inp + cache) > 0 ? ((cache / (inp + cache)) * 100) : 0);
       document.getElementById('session-cache-pct').innerText = `${cachePct.toFixed(1)}%`;
       document.getElementById('session-cache-tokens').innerText = `${fmt(cache)} tokens saved from quota`;
+
+      // OpenCode-only context subtitle: reasoning + TTFT
+      const ctxSub = document.getElementById('session-context-sub');
+      if (ctxSub) {
+        if (isOc) {
+          const bits = [];
+          if (Number(s.reasoning_tokens || 0) > 0) bits.push(`${fmt(s.reasoning_tokens)} reasoning`);
+          if (Number(s.ttft_avg_sec || 0) > 0) bits.push(`${Number(s.ttft_avg_sec).toFixed(2)}s TTFT`);
+          if (Number(s.tool_calls || 0) > 0) bits.push(`${fmt(s.tool_calls)} tools`);
+          ctxSub.innerText = bits.length ? bits.join(' · ') : 'Active OpenCode context memory';
+        } else {
+          ctxSub.innerText = 'Active conversation memory';
+        }
+      }
     }
 
     async function loadSessionTurns(sid) {
@@ -1992,7 +2585,13 @@ async function loadAnalytics() {
       }
 
       try {
-        const res = await fetch(`/api/sessions/turns?session_id=${encodeURIComponent(sid)}&limit=100`);
+        const sess = cachedSessionsList.find(function (x) { return x.session_id === sid; });
+        let turnSource = 'antigravity';
+        if (sess && sess.source === 'opencode') turnSource = 'opencode';
+        else if (!sess && sid.indexOf('ses_') === 0 && opencodeAvailable) turnSource = 'opencode';
+        else if (sessionsSource === 'opencode') turnSource = 'opencode';
+        const turnLimit = turnSource === 'opencode' ? 150 : 100;
+        const res = await fetch(`/api/sessions/turns?session_id=${encodeURIComponent(sid)}&limit=${turnLimit}&source=${turnSource}`);
         let turns = await res.json();
         if (turns && turns.turns) turns = turns.turns;
         const turnList = Array.isArray(turns) ? turns : [];
@@ -2011,20 +2610,58 @@ async function loadAnalytics() {
 
     function getTurnTypeBadge(turn) {
       const outp = turn.output_tokens || 0;
+      const isOc = turn.source === 'opencode';
+      if (turn.error_name || String(turn.finish_reason || '').toLowerCase() === 'error') {
+        return `<span class="swiss-badge swiss-badge-accent whitespace-nowrap gap-1" title="${_escHtml(turn.error_name || 'error')}"><span class="w-1.5 h-1.5 inline-block" style="background-color: var(--accent); border-radius: 1px;" aria-hidden="true"></span><span>${_escHtml(turn.error_name || 'Error')}</span></span>`;
+      }
       if (turn.is_compaction) {
         return `<span class="swiss-badge swiss-badge-accent whitespace-nowrap gap-1"><svg class="w-2.5 h-2.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg><span>Compaction</span></span>`;
       }
+      const agentLabel = isOc ? 'Model Turn' : 'Agent Turn';
       return outp > 0
-        ? `<span class="swiss-badge whitespace-nowrap gap-1"><span class="w-1.5 h-1.5 inline-block" style="background-color: var(--text-primary); border-radius: 1px;" aria-hidden="true"></span><span>Agent Turn</span></span>`
+        ? `<span class="swiss-badge whitespace-nowrap gap-1"><span class="w-1.5 h-1.5 inline-block" style="background-color: var(--text-primary); border-radius: 1px;" aria-hidden="true"></span><span>${agentLabel}</span></span>`
         : `<span class="swiss-badge swiss-badge-sage whitespace-nowrap gap-1"><span class="w-1.5 h-1.5 inline-block" style="background-color: var(--sage-text); border-radius: 1px;" aria-hidden="true"></span><span>User Prompt</span></span>`;
     }
 
     function createTurnDetailRow(turn, stepNum, typeBadge) {
       const inp = turn.input_tokens || 0;
       const outp = turn.output_tokens || 0;
+      const reas = Number(turn.reasoning_tokens || 0);
       const cache = turn.cache_read_tokens || 0;
-      const tot = turn.total_tokens || (inp + outp);
+      const tot = turn.total_tokens || (inp + outp + reas);
       const badge = typeBadge || getTurnTypeBadge(turn);
+      const isOc = turn.source === 'opencode';
+
+      let ocMeta = '';
+      let toolHtml = '';
+      let errorHtml = '';
+      if (isOc) {
+        const bits = [];
+        if (Number(turn.ttft_sec || 0) > 0) bits.push(`TTFT <strong class="swiss-text-primary">${Number(turn.ttft_sec).toFixed(2)}s</strong>`);
+        if (Number(turn.decode_tok_s || 0) > 0) bits.push(`Decode <strong class="swiss-text-sage">${Number(turn.decode_tok_s).toFixed(1)} tok/s</strong>`);
+        if (Number(turn.stream_sec || 0) > 0) bits.push(`Stream <strong class="swiss-text-primary">${Number(turn.stream_sec).toFixed(2)}s</strong>`);
+        if (Number(turn.total_duration_sec || 0) > 0) bits.push(`Total <strong class="swiss-text-primary">${Number(turn.total_duration_sec).toFixed(2)}s</strong>`);
+        if (turn.finish_reason) bits.push(`Finish <strong class="swiss-text-primary">${_escHtml(turn.finish_reason)}</strong>`);
+        if (turn.context_size) bits.push(`Ctx <strong class="swiss-text-primary">${fmt(turn.context_size)}</strong>`);
+        if (reas > 0) bits.push(`Reasoning <strong class="swiss-text-amber-300">${fmt(reas)}</strong>`);
+        ocMeta = bits.join(' <span class="swiss-text-muted">·</span> ');
+
+        const tools = Array.isArray(turn.tools) ? turn.tools : [];
+        if (tools.length) {
+          toolHtml = '<div class="oc-turn-tools">' + tools.map(function (t) {
+            const name = _escHtml(t.name || t.tool || 'tool');
+            const status = String(t.status || '').toLowerCase();
+            const cls = (status === 'error' || status === 'failed') ? 'oc-tool-chip oc-tool-chip-error' : 'oc-tool-chip';
+            const ms = Number(t.duration_ms || 0);
+            const label = ms > 0 ? `${name} ${Math.round(ms)}ms` : name;
+            return `<span class="${cls}" title="${name} (${_escHtml(status || 'ok')})">${label}</span>`;
+          }).join('') + '</div>';
+        }
+        if (turn.error_name || turn.error_message) {
+          const msg = turn.error_name ? `${turn.error_name}${turn.error_message ? ': ' + turn.error_message : ''}` : turn.error_message;
+          errorHtml = `<div class="oc-error-note">${_escHtml(String(msg))}</div>`;
+        }
+      }
 
       const expTr = document.createElement('tr');
       expTr.dataset.detailFor = String(stepNum);
@@ -2037,20 +2674,24 @@ async function loadAnalytics() {
                 <span>Step ${stepNum} Detailed Volume Breakdown</span>
                 ${badge}
               </div>
-              <div class="flex items-center gap-3 text-[11px] swiss-text-muted">
+              <div class="flex items-center gap-3 text-[11px] swiss-text-muted flex-wrap">
                 <span>Prompt: <strong class="swiss-text-primary">${fmt(inp)}</strong> (${tot > 0 ? (inp/tot*100).toFixed(1) : 0}%)</span>
                 <span>Output: <strong class="swiss-text-primary">${fmt(outp)}</strong> (${tot > 0 ? (outp/tot*100).toFixed(1) : 0}%)</span>
+                ${reas > 0 ? `<span>Reasoning: <strong class="swiss-text-primary">${fmt(reas)}</strong></span>` : ''}
                 <span>Cache Hit: <strong class="${cache > 0 ? 'swiss-text-accent' : 'swiss-text-primary'}">${fmt(cache)}</strong></span>
               </div>
+              ${ocMeta ? `<div class="oc-turn-meta"><span>${ocMeta}</span></div>` : ''}
             </div>
             <div class="text-[10.5px] font-mono swiss-text-muted">
-              <span>Timestamp: <strong class="swiss-text-primary">${turn.created_at || '--'}</strong></span>
+              <span>Timestamp: <strong class="swiss-text-primary">${_escHtml(turn.created_at || '--')}</strong></span>
             </div>
           </div>
           <div class="swiss-io-track">
             <div class="h-full" style="width: ${tot > 0 ? (inp/tot*100) : 50}%; background-color: var(--accent);" title="Input Prompt"></div>
             <div class="h-full" style="width: ${tot > 0 ? (outp/tot*100) : 50}%; background-color: var(--chart-day);" title="Generated Output"></div>
           </div>
+          ${toolHtml}
+          ${errorHtml}
         </td>
       `;
       return expTr;
@@ -2069,14 +2710,20 @@ async function loadAnalytics() {
         const stepNum = turn.step_index !== undefined ? turn.step_index : (idx + 1);
         const inp = turn.input_tokens || 0;
         const outp = turn.output_tokens || 0;
+        const reas = Number(turn.reasoning_tokens || 0);
         const cache = turn.cache_read_tokens || 0;
-        const tot = turn.total_tokens || (inp + outp);
+        const tot = turn.total_tokens || (inp + outp + reas);
         const typeBadge = getTurnTypeBadge(turn);
+        const isOc = turn.source === 'opencode';
 
         const cacheEff = (inp + cache) > 0 ? ((cache / (inp + cache)) * 100) : 0;
         let badgeClass = 'swiss-badge';
         let badgeText = 'Full Context';
-        if (cacheEff > 0) {
+        const decode = Number(turn.decode_tok_s || 0);
+        if (isOc && decode > 0) {
+          badgeClass = 'swiss-badge swiss-badge-sage';
+          badgeText = `${decode.toFixed(1)} t/s`;
+        } else if (cacheEff > 0) {
           badgeClass = 'swiss-badge swiss-badge-sage';
           badgeText = `${cacheEff.toFixed(0)}% Cached`;
         }
@@ -2086,11 +2733,12 @@ async function loadAnalytics() {
           try {
             timeStr = new Date(turn.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
           } catch(e) {
-            timeStr = turn.created_at.slice(11, 19);
+            timeStr = String(turn.created_at).slice(11, 19);
           }
         }
 
-        const modelDisplay = (turn.model || 'Gemini')
+        const rawModel = turn.model || (isOc ? 'DeepSeek' : 'Gemini');
+        const modelDisplay = _escHtml(rawModel)
           .replace('gemini-', '')
           .replace('-thinking', ' (think)');
 
@@ -2101,18 +2749,21 @@ async function loadAnalytics() {
         tr.onclick = () => toggleTurnExpand(stepNum, tr, turn);
 
         const isExpanded = expandedTurns.has(stepNum);
+        const outCell = reas > 0
+          ? `${fmt(outp)} <span class="swiss-text-muted">/ ${fmt(reas)}</span>`
+          : fmt(outp);
 
         tr.innerHTML = `
           <td class="py-1.5 px-3 text-center font-bold swiss-text-muted">${stepNum}</td>
           <td class="py-1.5 px-3 swiss-text-muted whitespace-nowrap">${timeStr}</td>
           <td class="py-1.5 px-3 text-center">${typeBadge}</td>
-          <td class="py-1.5 px-3 swiss-text-secondary truncate max-w-[130px]" title="${turn.model}">${modelDisplay}</td>
+          <td class="py-1.5 px-3 swiss-text-secondary truncate max-w-[130px]" title="${_escHtml(rawModel)}">${modelDisplay}</td>
           <td class="py-1.5 px-3 text-right swiss-text-secondary">${fmt(inp)}</td>
-          <td class="py-1.5 px-3 text-right swiss-text-secondary">${fmt(outp)}</td>
+          <td class="py-1.5 px-3 text-right swiss-text-secondary whitespace-nowrap">${outCell}</td>
           <td class="py-1.5 px-3 text-right ${cache > 0 ? 'swiss-text-accent font-semibold' : 'swiss-text-muted'}">${fmt(cache)}</td>
           <td class="py-1.5 px-3 text-right font-bold swiss-text-primary">${fmt(tot)}</td>
           <td class="py-1.5 px-3 text-center">
-            <span class="${badgeClass} whitespace-nowrap">
+            <span class="${badgeClass} whitespace-nowrap" title="${isOc && Number(turn.ttft_sec || 0) > 0 ? 'TTFT ' + Number(turn.ttft_sec).toFixed(2) + 's' : ''}">
               ${badgeText}
             </span>
           </td>
@@ -2635,6 +3286,11 @@ async function loadAnalytics() {
           });
           es.addEventListener('update', () => {
             fetchUpdateStatus();
+          });
+          es.addEventListener('opencode', () => {
+            if (document.hidden) return;
+            if (currentTab === 'analytics') loadAnalytics();
+            else if (currentTab === 'sessions') loadFleetSessions();
           });
           es.onerror = () => {
             setSseState(false);

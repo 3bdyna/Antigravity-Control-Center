@@ -98,6 +98,42 @@ from ui_html import load_static_bytes
 from version import APP_VERSION, GITHUB_REPO, is_frozen, updates_dir, cleanup_old_installers
 import updater
 
+# OpenCode / DeepSeek telemetry bridge (optional module, never mandatory).
+try:
+    import opencode_tracker
+    OPENCODE_TRACKER_AVAILABLE = True
+except Exception:  # pragma: no cover - absence must never break Antigravity features
+    opencode_tracker = None
+    OPENCODE_TRACKER_AVAILABLE = False
+
+
+def _opencode_status(enabled=True):
+    """Safe OpenCode status accessor with an empty fallback payload."""
+    if opencode_tracker is not None:
+        try:
+            return opencode_tracker.get_opencode_status(enabled=enabled)
+        except Exception as e:
+            log_msg(f"[OpenCode] status unavailable: {e}")
+    return {
+        "detected": False,
+        "db_exists": False,
+        "enabled": bool(enabled),
+        "has_data": False,
+        "total_sessions": 0,
+        "v2_sessions": 0,
+        "v1_sessions": 0,
+        "go_sessions": 0,
+        "swarm_sessions": 0,
+        "total_turns": 0,
+        "active_workers": 0,
+        "last_activity_iso": None,
+        "providers": [],
+    }
+
+
+def _opencode_enabled():
+    return bool(get_setting("enable_opencode_tracking", True)) and opencode_tracker is not None
+
 PORT = 28795
 AUTOPILOT_RUNNING = False
 AUTOPILOT_STATUS_TEXT = "Disabled (Safe Single-Account Mode)"
@@ -118,6 +154,7 @@ SETTINGS_FILE = os.path.join(SWITCHER_DIR, "settings.json")
 _SETTINGS_LOCK = threading.Lock()
 _DEFAULT_SETTINGS = {
     "auto_restart_antigravity_on_patch": True,
+    "enable_opencode_tracking": True,
 }
 _SETTINGS_CACHE = None
 
@@ -1033,23 +1070,158 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
+        # ---- OpenCode / DeepSeek telemetry endpoints (optional module) ----
+        if path == "/api/opencode/status":
+            self.send_json(_opencode_status(enabled=get_setting("enable_opencode_tracking", True)))
+            return
+
+        if path == "/api/opencode/summary":
+            if not _opencode_enabled():
+                self.send_json({"enabled": False, "source": "opencode", "totals": {}})
+                return
+            tr = qs.get("range", ["month"])[0]
+            scope = qs.get("scope", ["all"])[0]
+            model = qs.get("model", ["all"])[0]
+            try:
+                self.send_json(opencode_tracker.get_opencode_summary(time_range=tr, scope=scope, model_filter=model))
+            except Exception as e:
+                log_msg(f"[OpenCode] summary failed: {e}")
+                self.send_json({"enabled": True, "source": "opencode", "totals": {}, "error": str(e)})
+            return
+
+        if path == "/api/opencode/heatmap":
+            if not _opencode_enabled():
+                self.send_json([])
+                return
+            scope = qs.get("scope", ["all"])[0]
+            model = qs.get("model", ["all"])[0]
+            try:
+                self.send_json(opencode_tracker.get_opencode_heatmap(scope=scope, model_filter=model))
+            except Exception as e:
+                log_msg(f"[OpenCode] heatmap failed: {e}")
+                self.send_json([])
+            return
+
+        if path == "/api/opencode/hourly":
+            if not _opencode_enabled():
+                self.send_json([])
+                return
+            tr = qs.get("range", ["month"])[0]
+            scope = qs.get("scope", ["all"])[0]
+            model = qs.get("model", ["all"])[0]
+            try:
+                self.send_json(opencode_tracker.get_opencode_hourly(time_range=tr, scope=scope, model_filter=model))
+            except Exception as e:
+                log_msg(f"[OpenCode] hourly failed: {e}")
+                self.send_json([])
+            return
+
+        if path == "/api/opencode/sessions":
+            if not _opencode_enabled():
+                self.send_json([])
+                return
+            limit_val = qs.get("limit", ["50"])[0]
+            limit = int(limit_val) if limit_val.isdigit() else 50
+            scope = qs.get("scope", ["all"])[0]
+            inc_sub = qs.get("include_subagents", ["1"])[0] != "0"
+            try:
+                self.send_json(opencode_tracker.get_opencode_sessions(limit=limit, scope=scope, include_subagents=inc_sub))
+            except Exception as e:
+                log_msg(f"[OpenCode] sessions failed: {e}")
+                self.send_json([])
+            return
+
+        if path == "/api/opencode/turns":
+            if not _opencode_enabled():
+                self.send_json([])
+                return
+            sid = qs.get("session_id", [""])[0]
+            limit_val = qs.get("limit", ["150"])[0]
+            limit = int(limit_val) if limit_val.isdigit() else 150
+            if not sid:
+                self.send_json([])
+                return
+            try:
+                self.send_json(opencode_tracker.get_opencode_session_turns(sid, limit=limit))
+            except Exception as e:
+                log_msg(f"[OpenCode] turns failed: {e}")
+                self.send_json([])
+            return
+
         if path == "/api/tokens/summary":
             tr = qs.get("range", ["month"])[0]
             acc = qs.get("account", ["all"])[0]
-            summary = get_token_summary(time_range=tr, account=acc)
+            scope = qs.get("scope", ["all"])[0]
+            model = qs.get("model", ["all"])[0]
+            src = qs.get("source", ["antigravity"])[0]
+            if src not in ("antigravity", "opencode", "combined"):
+                src = "antigravity"
+            if src != "antigravity" and not _opencode_enabled():
+                src = "antigravity"
+            if src == "antigravity":
+                summary = get_token_summary(time_range=tr, account=acc)
+            else:
+                try:
+                    oc_summary = opencode_tracker.get_opencode_summary(time_range=tr, scope=scope, model_filter=model)
+                    if src == "combined":
+                        ag_summary = get_token_summary(time_range=tr, account=acc)
+                        summary = opencode_tracker.merge_combined_summary(ag_summary, oc_summary)
+                    else:
+                        summary = oc_summary
+                except Exception as e:
+                    log_msg(f"[OpenCode] summary fallback to Antigravity: {e}")
+                    summary = get_token_summary(time_range=tr, account=acc)
             self.send_json(summary)
             return
 
         if path == "/api/tokens/heatmap":
             acc = qs.get("account", ["all"])[0]
-            heatmap = get_daily_heatmap(account=acc)
+            scope = qs.get("scope", ["all"])[0]
+            model = qs.get("model", ["all"])[0]
+            src = qs.get("source", ["antigravity"])[0]
+            if src not in ("antigravity", "opencode", "combined"):
+                src = "antigravity"
+            if src != "antigravity" and not _opencode_enabled():
+                src = "antigravity"
+            if src == "antigravity":
+                heatmap = get_daily_heatmap(account=acc)
+            else:
+                try:
+                    oc_heatmap = opencode_tracker.get_opencode_heatmap(scope=scope, model_filter=model)
+                    if src == "combined":
+                        heatmap = opencode_tracker.merge_combined_heatmap(get_daily_heatmap(account=acc), oc_heatmap)
+                    else:
+                        heatmap = oc_heatmap
+                except Exception as e:
+                    log_msg(f"[OpenCode] heatmap fallback to Antigravity: {e}")
+                    heatmap = get_daily_heatmap(account=acc)
             self.send_json(heatmap)
             return
 
         if path == "/api/tokens/hourly":
             tr = qs.get("range", ["month"])[0]
             acc = qs.get("account", ["all"])[0]
-            hourly = get_hourly_productivity(account=acc, range_key=tr)
+            scope = qs.get("scope", ["all"])[0]
+            model = qs.get("model", ["all"])[0]
+            src = qs.get("source", ["antigravity"])[0]
+            if src not in ("antigravity", "opencode", "combined"):
+                src = "antigravity"
+            if src != "antigravity" and not _opencode_enabled():
+                src = "antigravity"
+            if src == "antigravity":
+                hourly = get_hourly_productivity(account=acc, range_key=tr)
+            else:
+                try:
+                    oc_hourly = opencode_tracker.get_opencode_hourly(time_range=tr, scope=scope, model_filter=model)
+                    if src == "combined":
+                        hourly = opencode_tracker.merge_combined_hourly(
+                            get_hourly_productivity(account=acc, range_key=tr), oc_hourly
+                        )
+                    else:
+                        hourly = oc_hourly
+                except Exception as e:
+                    log_msg(f"[OpenCode] hourly fallback to Antigravity: {e}")
+                    hourly = get_hourly_productivity(account=acc, range_key=tr)
             self.send_json(hourly)
             return
 
@@ -1076,7 +1248,34 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             limit_val = qs.get("limit", ["25"])[0]
             limit = int(limit_val) if limit_val.isdigit() else 25
             inc_sub = qs.get("include_subagents", ["0"])[0] == "1"
-            sessions = get_recent_sessions(limit=limit, account=acc, include_subagents=inc_sub)
+            src = qs.get("source", ["antigravity"])[0]
+            scope = qs.get("scope", ["all"])[0]
+            if src not in ("antigravity", "opencode", "all"):
+                src = "antigravity"
+            if src != "antigravity" and not _opencode_enabled():
+                src = "antigravity"
+            sessions = []
+            if src == "antigravity":
+                sessions = get_recent_sessions(limit=limit, account=acc, include_subagents=inc_sub)
+            else:
+                try:
+                    if src == "opencode":
+                        sessions = opencode_tracker.get_opencode_sessions(
+                            limit=limit, scope=scope, include_subagents=inc_sub
+                        )
+                    else:
+                        ag_sessions = get_recent_sessions(limit=limit, account=acc, include_subagents=inc_sub)
+                        for s in ag_sessions:
+                            s["source"] = "antigravity"
+                        oc_sessions = opencode_tracker.get_opencode_sessions(
+                            limit=limit, scope=scope, include_subagents=inc_sub
+                        )
+                        merged = list(ag_sessions) + list(oc_sessions)
+                        merged.sort(key=lambda s: str(s.get("last_turn") or ""), reverse=True)
+                        sessions = merged[:limit]
+                except Exception as e:
+                    log_msg(f"[OpenCode] sessions fallback to Antigravity: {e}")
+                    sessions = get_recent_sessions(limit=limit, account=acc, include_subagents=inc_sub)
             self.send_json(sessions)
             return
 
@@ -1084,7 +1283,19 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             sid = qs.get("session_id", [""])[0]
             limit_val = qs.get("limit", ["50"])[0]
             limit = int(limit_val) if limit_val.isdigit() else 50
-            turns = get_session_turns(session_id=sid, limit=limit)
+            src = qs.get("source", [""])[0]
+            if src not in ("antigravity", "opencode"):
+                src = "opencode" if (sid.startswith("ses_") and _opencode_enabled()) else "antigravity"
+            if src == "opencode" and not _opencode_enabled():
+                src = "antigravity"
+            if src == "opencode":
+                try:
+                    turns = opencode_tracker.get_opencode_session_turns(sid, limit=max(limit, 150))
+                except Exception as e:
+                    log_msg(f"[OpenCode] turns fallback: {e}")
+                    turns = []
+            else:
+                turns = get_session_turns(session_id=sid, limit=limit)
             self.send_json(turns)
             return
 
@@ -1115,20 +1326,58 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             fmt_type = qs.get("format", ["json"])[0]
             tr = qs.get("range", ["month"])[0]
             acc = qs.get("account", ["all"])[0]
-            events = get_all_events(time_range=tr, account=acc)
+            scope = qs.get("scope", ["all"])[0]
+            model = qs.get("model", ["all"])[0]
+            src = qs.get("source", ["antigravity"])[0]
+            if src not in ("antigravity", "opencode", "combined"):
+                src = "antigravity"
+            if src != "antigravity" and not _opencode_enabled():
+                src = "antigravity"
+
+            ag_events = get_all_events(time_range=tr, account=acc)
+            oc_events = []
+            if src != "antigravity":
+                try:
+                    oc_events = opencode_tracker.get_opencode_export_events(
+                        time_range=tr, scope=scope, model_filter=model
+                    )
+                except Exception as e:
+                    log_msg(f"[OpenCode] export fallback to Antigravity: {e}")
+                    src = "antigravity"
+                    oc_events = []
+
+            if src == "opencode":
+                events = [dict(e, source="opencode") for e in oc_events]
+            elif src == "combined":
+                events = [dict(e, source="antigravity") for e in ag_events]
+                events += [dict(e, source="opencode") for e in oc_events]
+                events.sort(key=lambda e: str(e.get("created_at") or ""), reverse=True)
+            else:
+                events = ag_events
 
             if fmt_type == "csv":
                 import io, csv
                 output = io.StringIO()
                 output.write('\ufeff')  # UTF-8 BOM for Excel
                 writer = csv.writer(output)
-                writer.writerow(["ID", "Session ID", "Created At", "Day", "Account", "Model", "Input Tokens", "Output Tokens", "Cache Read Tokens", "Total Tokens"])
-                for e in events:
-                    writer.writerow([e["id"], e["session_id"], e["created_at"], e["day"], e["account"], e["model"], e["input_tokens"], e["output_tokens"], e["cache_read_tokens"], e["total_tokens"]])
+                if src == "antigravity":
+                    writer.writerow(["ID", "Session ID", "Created At", "Day", "Account", "Model", "Input Tokens", "Output Tokens", "Cache Read Tokens", "Total Tokens"])
+                    for e in events:
+                        writer.writerow([e["id"], e["session_id"], e["created_at"], e["day"], e["account"], e["model"], e["input_tokens"], e["output_tokens"], e["cache_read_tokens"], e["total_tokens"]])
+                else:
+                    writer.writerow(["ID", "Session ID", "Created At", "Day", "Account", "Source", "Model", "Input Tokens", "Output Tokens", "Reasoning Tokens", "Cache Read Tokens", "Total Tokens", "Decode Tok/s", "TTFT (s)"])
+                    for e in events:
+                        writer.writerow([
+                            e.get("id", ""), e.get("session_id", ""), e.get("created_at", ""), e.get("day", ""),
+                            e.get("account", ""), e.get("source", src), e.get("model", ""),
+                            e.get("input_tokens", 0) or 0, e.get("output_tokens", 0) or 0,
+                            e.get("reasoning_tokens", 0) or 0, e.get("cache_read_tokens", 0) or 0,
+                            e.get("total_tokens", 0) or 0, e.get("decode_tok_s", 0) or 0, e.get("ttft_sec", 0) or 0,
+                        ])
                 body = output.getvalue().encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
-                self.send_header("Content-Disposition", f"attachment; filename=tokens_{tr}_{acc}_{datetime.now().strftime('%Y%m%d')}.csv")
+                self.send_header("Content-Disposition", f"attachment; filename=tokens_{src}_{tr}_{acc}_{datetime.now().strftime('%Y%m%d')}.csv")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -1137,7 +1386,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                 body = json.dumps(events, indent=2).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Disposition", f"attachment; filename=tokens_{tr}_{acc}_{datetime.now().strftime('%Y%m%d')}.json")
+                self.send_header("Content-Disposition", f"attachment; filename=tokens_{src}_{tr}_{acc}_{datetime.now().strftime('%Y%m%d')}.json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -1274,10 +1523,11 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/settings":
             new_settings = update_settings(post_data)
-            log_msg(
-                "Updated setting: auto_restart_antigravity_on_patch = "
-                f"{new_settings.get('auto_restart_antigravity_on_patch')}"
+            changed_keys = ", ".join(
+                f"{k}={new_settings.get(k)}" for k in (post_data or {}) if k in _DEFAULT_SETTINGS
             )
+            if changed_keys:
+                log_msg(f"Updated settings: {changed_keys}")
             LocalApiHandler.cached_status = None
             broadcast_status_event()
             self.send_json({"ok": True, "settings": new_settings})
@@ -1531,6 +1781,8 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             "antigravity_restart_needed": patch_state.get("restart_needed", False),
             "antigravity_patch_reason": patch_state.get("reason", ""),
             "auto_restart_antigravity_on_patch": get_setting("auto_restart_antigravity_on_patch", True),
+            "enable_opencode_tracking": get_setting("enable_opencode_tracking", True),
+            "opencode": _opencode_status(enabled=get_setting("enable_opencode_tracking", True)),
         }
         LocalApiHandler.cached_status = payload
         LocalApiHandler.last_status_fetch = now
@@ -1877,7 +2129,24 @@ def _run_daemon_inner():
         except Exception:
             pass
 
-        token_watcher = BackgroundTokenWatcher(interval_sec=3.0, on_new_events=broadcast_status_event)
+        def _on_token_poll_tick():
+            try:
+                if not get_setting("enable_opencode_tracking", True):
+                    return
+                if opencode_tracker is None:
+                    return
+                if opencode_tracker.check_opencode_changed():
+                    LocalApiHandler.cached_status = None
+                    broadcast_event("opencode")
+                    broadcast_status_event()
+            except Exception:
+                pass
+
+        token_watcher = BackgroundTokenWatcher(
+            interval_sec=3.0,
+            on_new_events=broadcast_status_event,
+            on_poll_tick=_on_token_poll_tick,
+        )
         token_watcher.start()
 
         asar_watchdog = AntigravityAsarWatchdog(check_interval_sec=3.0)

@@ -456,10 +456,11 @@ def backfill_and_sync():
     return len(all_events)
 
 class BackgroundTokenWatcher(threading.Thread):
-    def __init__(self, interval_sec=2.5, on_new_events=None):
+    def __init__(self, interval_sec=2.5, on_new_events=None, on_poll_tick=None):
         super().__init__(daemon=True, name="BackgroundTokenWatcher")
         self.interval_sec = interval_sec
         self.on_new_events = on_new_events
+        self.on_poll_tick = on_poll_tick
         self.running = True
 
     def run(self):
@@ -468,6 +469,11 @@ class BackgroundTokenWatcher(threading.Thread):
             added = backfill_and_sync()
             if added and self.on_new_events:
                 self.on_new_events()
+            if self.on_poll_tick:
+                try:
+                    self.on_poll_tick()
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -479,6 +485,11 @@ class BackgroundTokenWatcher(threading.Thread):
                     self.on_new_events()
             except Exception:
                 pass
+            if self.on_poll_tick:
+                try:
+                    self.on_poll_tick()
+                except Exception:
+                    pass
 
     def stop(self):
         self.running = False

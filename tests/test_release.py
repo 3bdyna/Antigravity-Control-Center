@@ -217,6 +217,40 @@ class TestInstallerAndPrivacyGuardrails(unittest.TestCase):
                     offenders.append(f"{path.relative_to(REPO_ROOT)} contains {token!r}")
         self.assertEqual(offenders, [], "Hardcoded personal paths found: " + "; ".join(offenders))
 
+        # OpenCode telemetry bridge (when present) must also be scanned.
+        opencode_module = REPO_ROOT / "opencode_tracker.py"
+        if opencode_module.is_file():
+            self.assertIn(
+                opencode_module,
+                set(candidate_files),
+                "opencode_tracker.py must be covered by the no-hardcoded-paths privacy check",
+            )
+
+    def test_opencode_tracking_setting_default_and_persistence(self):
+        self.assertIn("enable_opencode_tracking", app._DEFAULT_SETTINGS)
+        self.assertTrue(app._DEFAULT_SETTINGS.get("enable_opencode_tracking"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = str(Path(tmp) / "settings.json")
+            with mock.patch.object(app, "SETTINGS_FILE", settings_file), \
+                 mock.patch.object(app, "_SETTINGS_CACHE", None):
+                default_settings = app.load_settings()
+                self.assertTrue(default_settings.get("enable_opencode_tracking"))
+
+                updated = app.update_settings({"enable_opencode_tracking": False})
+                self.assertFalse(updated.get("enable_opencode_tracking"))
+                self.assertTrue(Path(settings_file).is_file())
+
+                # Force a cold read from disk (simulates app restart).
+                app._SETTINGS_CACHE = None
+                reloaded = app.load_settings()
+                self.assertFalse(reloaded.get("enable_opencode_tracking"))
+
+                # Re-enable and confirm it round-trips back to True.
+                app.update_settings({"enable_opencode_tracking": True})
+                app._SETTINGS_CACHE = None
+                self.assertTrue(app.load_settings().get("enable_opencode_tracking"))
+
     def test_companion_scripts_and_spec_bundle_parity(self):
         spec_path = REPO_ROOT / "AntigravityControlCenter.spec"
         build_script_path = REPO_ROOT / "scripts" / "build_release.ps1"
