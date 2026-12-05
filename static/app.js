@@ -858,8 +858,8 @@ let currentState = null;
       const afCard = document.getElementById('af-card');
       if (!grid || !cmCard || !afCard) return;
 
-      // Antigravity optimizer cards are irrelevant in OpenCode / Combined modes.
-      if (analyticsSource !== 'antigravity') {
+      // Show Antigravity optimizer cards in both Antigravity and Combined modes (hide only in OpenCode-only mode).
+      if (analyticsSource === 'opencode') {
         grid.classList.add('opt-hidden');
         return;
       }
