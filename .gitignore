@@ -25,6 +25,13 @@ accounts/
 quotas_cache.json
 active_email.txt
 watcher_state.json
+.env
+.env.*
+*.key
+*.pem
+*secret*
+*passwords*
+deploy_config.json
 
 # OS / IDE
 .DS_Store
