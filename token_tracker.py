@@ -2890,11 +2890,26 @@ def _collect_local_transcript_files(home_dir):
     return files
 
 
-def get_agy_fast_stats():
+_AGY_FAST_SUMMARY_CACHE = None
+_AGY_FAST_SUMMARY_TS = 0.0
+_AGY_FAST_SUMMARY_TTL_SEC = 8.0
+
+
+def get_agy_fast_stats(force=False):
     """
     Aggregates agy-fast MCP plugin status, batched operations, turn savings,
     tool breakdown, health checks, and all-time daily activity from local transcripts.
     """
+    global _AGY_FAST_SUMMARY_CACHE, _AGY_FAST_SUMMARY_TS
+    now_mono = time.monotonic()
+    with _AGY_FAST_CACHE_LOCK:
+        if (
+            not force
+            and _AGY_FAST_SUMMARY_CACHE is not None
+            and (now_mono - _AGY_FAST_SUMMARY_TS) < _AGY_FAST_SUMMARY_TTL_SEC
+        ):
+            return _AGY_FAST_SUMMARY_CACHE
+
     home_dir = os.environ.get("USERPROFILE") or os.path.expanduser("~")
     plugin_info = _inspect_agy_fast_plugin(home_dir)
     transcript_files = _collect_local_transcript_files(home_dir)
@@ -3058,6 +3073,10 @@ def get_agy_fast_stats():
 
     if latest_ts_ms is not None:
         stats["last_updated"] = datetime.fromtimestamp(latest_ts_ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    with _AGY_FAST_CACHE_LOCK:
+        _AGY_FAST_SUMMARY_CACHE = stats
+        _AGY_FAST_SUMMARY_TS = time.monotonic()
 
     return stats
 

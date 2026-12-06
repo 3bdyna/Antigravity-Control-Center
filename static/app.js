@@ -765,10 +765,6 @@ let currentState = null;
           const tpm = currentState.burn_rate || 0;
           const tps = currentState.tokens_per_sec !== undefined ? currentState.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
           document.getElementById('top-burn-rate').innerText = `${tps} tok/s (${fmt(tpm)}/m)`;
-          const statTps = document.getElementById('stat-tokens-per-sec');
-          if (statTps) statTps.innerText = `${tps} tok/s`;
-          const statTpm = document.getElementById('stat-tokens-per-min');
-          if (statTpm) statTpm.innerText = `${fmt(tpm)} tok/min total burn`;
         }
 
         if (currentState.logs) {
@@ -777,7 +773,11 @@ let currentState = null;
         }
 
         if (currentTab === 'analytics') {
-          loadAnalytics();
+          const nowMs = Date.now();
+          if (nowMs - _lastSseAnalyticsRefreshAt > 2000) {
+            _lastSseAnalyticsRefreshAt = nowMs;
+            loadAnalytics();
+          }
         }
       } catch (e) {
         console.error('Fetch status error:', e);
@@ -975,45 +975,53 @@ let currentState = null;
       grid.classList.toggle('opt-single-col', visibleCount === 1);
     }
 
+    let _lastSseAnalyticsRefreshAt = 0;
+
+    function _applyContextModeData(d) {
+      if (!d) return;
+      optimizerCardState.contextMode = d;
+      setOptimizerStatusBadge(document.getElementById('cm-status-badge'), Boolean(d.active));
+      if (document.getElementById('cm-reduction-pct')) {
+        const pct = d.reduction_pct || 0;
+        const pctStr = (pct >= 99 && pct < 100) ? pct.toFixed(2) : pct.toFixed(1);
+        document.getElementById('cm-reduction-pct').innerText = `${pctStr}%`;
+      }
+      if (document.getElementById('cm-tokens-saved')) {
+        const tok = d.tokens_saved || 0;
+        document.getElementById('cm-tokens-saved').innerText = tok > 0 ? `~${fmt(tok)}` : '0';
+      }
+      const cmSavedCell = document.getElementById('cm-saved-cell');
+      if (cmSavedCell) {
+        const mb = ((d.bytes_sandboxed || 0) / (1024 * 1024)).toFixed(2);
+        cmSavedCell.title = `Estimated ~${fmt(d.tokens_saved || 0)} prompt tokens kept out of context (${mb} MB suppressed output ÷ 4 bytes/tok, single-turn lower bound)`;
+      }
+      if (document.getElementById('cm-bytes-sandboxed')) {
+        const mb = ((d.bytes_sandboxed || 0) / (1024 * 1024)).toFixed(1);
+        document.getElementById('cm-bytes-sandboxed').innerText = `${mb} MB`;
+      }
+      if (document.getElementById('cm-total-calls')) {
+        document.getElementById('cm-total-calls').innerText = fmt(d.total_calls || 0);
+      }
+      const cmCallsDetail = document.getElementById('cm-calls-detail');
+      if (cmCallsDetail) {
+        const tools = Object.entries(d.by_tool || {}).map(([t, info]) => `${t}: ${info.calls}`).join(' · ');
+        const detailText = tools || 'No intercepted calls';
+        cmCallsDetail.innerText = detailText;
+        cmCallsDetail.title = detailText;
+      }
+      if (document.getElementById('cm-last-updated') && d.last_updated) {
+        document.getElementById('cm-last-updated').innerText = `Last sync: ${d.last_updated}`;
+      }
+      renderContextModeDaily(d);
+      updateOptimizerGridVisibility();
+    }
+
     async function loadContextModeData() {
       try {
         const res = await fetch('/api/context-mode/stats');
         const d = await res.json();
-        optimizerCardState.contextMode = d;
-        setOptimizerStatusBadge(document.getElementById('cm-status-badge'), Boolean(d.active));
-        if (document.getElementById('cm-reduction-pct')) {
-          const pct = d.reduction_pct || 0;
-          const pctStr = (pct >= 99 && pct < 100) ? pct.toFixed(2) : pct.toFixed(1);
-          document.getElementById('cm-reduction-pct').innerText = `${pctStr}%`;
-        }
-        if (document.getElementById('cm-tokens-saved')) {
-          const tok = d.tokens_saved || 0;
-          document.getElementById('cm-tokens-saved').innerText = tok > 0 ? `~${fmt(tok)}` : '0';
-        }
-        const cmSavedCell = document.getElementById('cm-saved-cell');
-        if (cmSavedCell) {
-          const mb = ((d.bytes_sandboxed || 0) / (1024 * 1024)).toFixed(2);
-          cmSavedCell.title = `Estimated ~${fmt(d.tokens_saved || 0)} prompt tokens kept out of context (${mb} MB suppressed output ÷ 4 bytes/tok, single-turn lower bound)`;
-        }
-        if (document.getElementById('cm-bytes-sandboxed')) {
-          const mb = ((d.bytes_sandboxed || 0) / (1024 * 1024)).toFixed(1);
-          document.getElementById('cm-bytes-sandboxed').innerText = `${mb} MB`;
-        }
-        if (document.getElementById('cm-total-calls')) {
-          document.getElementById('cm-total-calls').innerText = fmt(d.total_calls || 0);
-        }
-        const cmCallsDetail = document.getElementById('cm-calls-detail');
-        if (cmCallsDetail) {
-          const tools = Object.entries(d.by_tool || {}).map(([t, info]) => `${t}: ${info.calls}`).join(' · ');
-          const detailText = tools || 'No intercepted calls';
-          cmCallsDetail.innerText = detailText;
-          cmCallsDetail.title = detailText;
-        }
-        if (document.getElementById('cm-last-updated') && d.last_updated) {
-          document.getElementById('cm-last-updated').innerText = `Last sync: ${d.last_updated}`;
-        }
-        renderContextModeDaily(d);
-        updateOptimizerGridVisibility();
+        try { localStorage.setItem('ag_last_cm', JSON.stringify(d)); } catch (e) {}
+        _applyContextModeData(d);
       } catch (e) {
         console.error('Failed to load context-mode stats:', e);
         updateOptimizerGridVisibility();
@@ -1028,76 +1036,82 @@ let currentState = null;
       run_checks: 'check'
     };
 
+    function _applyAgyFastData(d) {
+      if (!d) return;
+      optimizerCardState.agyFast = d;
+
+      const verBadge = document.getElementById('af-version-badge');
+      if (verBadge) {
+        verBadge.innerText = d.version ? `v${d.version}` : 'Not Installed';
+        const modeLabel = d.tool_loading && d.tool_loading !== 'unknown' ? d.tool_loading : 'mcp';
+        verBadge.title = d.installed
+          ? `agy-fast v${d.version || '--'} (${modeLabel} mode · hook ${d.hook_ready ? 'ok' : 'missing'})`
+          : 'agy-fast plugin not detected';
+      }
+
+      const statusLabel = d.active ? 'Active' : (d.installed ? 'Ready' : 'Offline');
+      setOptimizerStatusBadge(document.getElementById('af-status-badge'), Boolean(d.active), statusLabel, statusLabel);
+
+      const batchBadge = document.getElementById('af-batch-badge');
+      if (batchBadge) {
+        const mult = Number(d.batch_multiplier || 0);
+        batchBadge.innerText = `${mult.toFixed(1)}× batch`;
+      }
+
+      if (document.getElementById('af-tokens-saved')) {
+        const tok = d.tokens_saved || 0;
+        document.getElementById('af-tokens-saved').innerText = tok > 0 ? `~${fmt(tok)}` : '0';
+      }
+      const afSavedCell = document.getElementById('af-saved-cell');
+      if (afSavedCell) {
+        afSavedCell.title = `Conservative uncached tokens saved: ~${fmt(d.outline_tokens_saved || 0)} tok (outline file-reads avoided) + ~${fmt(d.turn_tokens_saved || 0)} tok (collapsed turn output) · Plus ~${fmt(d.cache_reads_avoided || 0)} cached prefix re-reads avoided`;
+      }
+      if (document.getElementById('af-batched-ops')) {
+        document.getElementById('af-batched-ops').innerText = fmt(d.batched_ops || 0);
+      }
+      if (document.getElementById('af-turns-saved')) {
+        document.getElementById('af-turns-saved').innerText = fmt(d.turns_saved || 0);
+      }
+      if (document.getElementById('af-total-calls')) {
+        document.getElementById('af-total-calls').innerText = fmt(d.total_calls || 0);
+      }
+
+      const afCallsDetail = document.getElementById('af-calls-detail');
+      if (afCallsDetail) {
+        const tools = Object.entries(d.by_tool || {})
+          .map(([t, info]) => `${AGY_FAST_SHORT_NAMES[t] || t}: ${info.calls}`)
+          .join(' · ');
+        const detailText = tools || (d.installed ? 'Ready for batched MCP calls' : 'Plugin not installed');
+        afCallsDetail.innerText = detailText;
+        afCallsDetail.title = detailText;
+      }
+
+      const healthEl = document.getElementById('af-health-detail');
+      if (healthEl) {
+        const h = d.health || {};
+        const spills = h.spills || 0;
+        const errs = (h.errors || 0) + (h.corrupted_args || 0);
+        const sessFast = d.sessions_with_fast || 0;
+        const snaps = d.sessions_with_snapshot || 0;
+        healthEl.innerText = errs > 0
+          ? `${sessFast} sess · ${spills} spills · ${errs} err`
+          : `${sessFast} sess · ${snaps} snap · ${spills} spills`;
+        const speedTip = (d.with_fast_tps > 0 && d.baseline_tps > 0)
+          ? ` · ${d.with_fast_tps} vs ${d.baseline_tps} tok/s`
+          : '';
+        healthEl.title = `Sessions: ${sessFast}/${d.total_sessions || 0} · Snapshots: ${snaps} · Spills: ${spills} · Errors: ${h.errors || 0} · Corrupted args: ${h.corrupted_args || 0}${speedTip}`;
+      }
+
+      renderAgyFastDaily(d);
+      updateOptimizerGridVisibility();
+    }
+
     async function loadAgyFastData() {
       try {
         const res = await fetch('/api/agy-fast/stats');
         const d = await res.json();
-        optimizerCardState.agyFast = d;
-
-        const verBadge = document.getElementById('af-version-badge');
-        if (verBadge) {
-          verBadge.innerText = d.version ? `v${d.version}` : 'Not Installed';
-          const modeLabel = d.tool_loading && d.tool_loading !== 'unknown' ? d.tool_loading : 'mcp';
-          verBadge.title = d.installed
-            ? `agy-fast v${d.version || '--'} (${modeLabel} mode · hook ${d.hook_ready ? 'ok' : 'missing'})`
-            : 'agy-fast plugin not detected';
-        }
-
-        const statusLabel = d.active ? 'Active' : (d.installed ? 'Ready' : 'Offline');
-        setOptimizerStatusBadge(document.getElementById('af-status-badge'), Boolean(d.active), statusLabel, statusLabel);
-
-        const batchBadge = document.getElementById('af-batch-badge');
-        if (batchBadge) {
-          const mult = Number(d.batch_multiplier || 0);
-          batchBadge.innerText = `${mult.toFixed(1)}× batch`;
-        }
-
-        if (document.getElementById('af-tokens-saved')) {
-          const tok = d.tokens_saved || 0;
-          document.getElementById('af-tokens-saved').innerText = tok > 0 ? `~${fmt(tok)}` : '0';
-        }
-        const afSavedCell = document.getElementById('af-saved-cell');
-        if (afSavedCell) {
-          afSavedCell.title = `Conservative uncached tokens saved: ~${fmt(d.outline_tokens_saved || 0)} tok (outline file-reads avoided) + ~${fmt(d.turn_tokens_saved || 0)} tok (collapsed turn output) · Plus ~${fmt(d.cache_reads_avoided || 0)} cached prefix re-reads avoided`;
-        }
-        if (document.getElementById('af-batched-ops')) {
-          document.getElementById('af-batched-ops').innerText = fmt(d.batched_ops || 0);
-        }
-        if (document.getElementById('af-turns-saved')) {
-          document.getElementById('af-turns-saved').innerText = fmt(d.turns_saved || 0);
-        }
-        if (document.getElementById('af-total-calls')) {
-          document.getElementById('af-total-calls').innerText = fmt(d.total_calls || 0);
-        }
-
-        const afCallsDetail = document.getElementById('af-calls-detail');
-        if (afCallsDetail) {
-          const tools = Object.entries(d.by_tool || {})
-            .map(([t, info]) => `${AGY_FAST_SHORT_NAMES[t] || t}: ${info.calls}`)
-            .join(' · ');
-          const detailText = tools || (d.installed ? 'Ready for batched MCP calls' : 'Plugin not installed');
-          afCallsDetail.innerText = detailText;
-          afCallsDetail.title = detailText;
-        }
-
-        const healthEl = document.getElementById('af-health-detail');
-        if (healthEl) {
-          const h = d.health || {};
-          const spills = h.spills || 0;
-          const errs = (h.errors || 0) + (h.corrupted_args || 0);
-          const sessFast = d.sessions_with_fast || 0;
-          const snaps = d.sessions_with_snapshot || 0;
-          healthEl.innerText = errs > 0
-            ? `${sessFast} sess · ${spills} spills · ${errs} err`
-            : `${sessFast} sess · ${snaps} snap · ${spills} spills`;
-          const speedTip = (d.with_fast_tps > 0 && d.baseline_tps > 0)
-            ? ` · ${d.with_fast_tps} vs ${d.baseline_tps} tok/s`
-            : '';
-          healthEl.title = `Sessions: ${sessFast}/${d.total_sessions || 0} · Snapshots: ${snaps} · Spills: ${spills} · Errors: ${h.errors || 0} · Corrupted args: ${h.corrupted_args || 0}${speedTip}`;
-        }
-
-        renderAgyFastDaily(d);
-        updateOptimizerGridVisibility();
+        try { localStorage.setItem('ag_last_af', JSON.stringify(d)); } catch (e) {}
+        _applyAgyFastData(d);
       } catch (e) {
         console.error('Failed to load agy-fast stats:', e);
         updateOptimizerGridVisibility();
@@ -1358,6 +1372,17 @@ async function loadAnalytics() {
       if (aSel) aSel.value = analyticsSource;
       _updateOpenCodeModelSelectVisibility();
 
+      // Fire optimizer cards, heatmap, and hourly in parallel immediately (do not wait on summary)
+      if (analyticsSource !== 'opencode') {
+        loadContextModeData();
+        loadAgyFastData();
+      } else {
+        const grid = document.getElementById('opt-dual-grid');
+        if (grid) grid.classList.add('opt-hidden');
+      }
+      loadHeatmapData(acc);
+      loadHourlyData(acc);
+
       let summaryUrl = `/api/tokens/summary?range=${currentTimeRange}&account=${encodeURIComponent(acc)}&source=${analyticsSource}`;
       if (analyticsSource !== 'antigravity') {
         summaryUrl += `&scope=${encodeURIComponent(opencodeScope)}&model=${encodeURIComponent(opencodeModelFilter)}`;
@@ -1368,21 +1393,6 @@ async function loadAnalytics() {
         renderAnalyticsData(data);
       } catch (e) {
         console.error('Failed to load token analytics:', e);
-      }
-
-      // Feature 1: Load Activity Heatmap (Yearly/365d)
-      loadHeatmapData(acc);
-
-      // Feature 5: Load 24-Hour Productivity Data
-      loadHourlyData(acc);
-
-      // Optimizer Live Stats (context-mode + agy-fast) — show in both Antigravity & Combined modes
-      if (analyticsSource !== 'opencode') {
-        loadContextModeData();
-        loadAgyFastData();
-      } else {
-        const grid = document.getElementById('opt-dual-grid');
-        if (grid) grid.classList.add('opt-hidden');
       }
     }
 
@@ -1536,17 +1546,13 @@ async function loadAnalytics() {
       }
 
       // Velocity / speed card — keep Antigravity speed and OpenCode Go speed strictly separate
+      // (Page 1 #top-burn-rate is owned exclusively by fetchStatus so neither pill ever flickers)
       const tpm = burn.tokens_per_min || 0;
       const burnTps = burn.tokens_per_sec !== undefined ? burn.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
       const hourly = burn.tokens_last_hour !== undefined ? burn.tokens_last_hour : Math.round(tpm * 60);
       const agTps = offload.ag_tok_s !== undefined ? Number(offload.ag_tok_s) : burnTps;
       const ocTps = offload.oc_tok_s !== undefined ? Number(offload.oc_tok_s) : (speed.decode_tok_s !== undefined ? Number(speed.decode_tok_s) : 0);
       const peakTps = speed.peak_tok_s !== undefined ? Number(speed.peak_tok_s) : ocTps;
-
-      // Page 1 Accounts velocity pill always reflects Antigravity's own speed
-      if (src !== 'opencode') {
-        document.getElementById('top-burn-rate').innerText = `${_fmtRate(src === 'combined' ? agTps : burnTps)} tok/s (${fmt(tpm)}/m)`;
-      }
 
       const heroTps = src === 'opencode' ? ocTps : (src === 'combined' ? agTps : burnTps);
       const statTps = document.getElementById('stat-tokens-per-sec');
@@ -3329,14 +3335,16 @@ async function loadAnalytics() {
             const tpm = currentState.burn_rate || 0;
             const tps = currentState.tokens_per_sec !== undefined ? currentState.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
             document.getElementById('top-burn-rate').innerText = `${tps} tok/s (${fmt(tpm)}/m)`;
-            const statTps = document.getElementById('stat-tokens-per-sec');
-            if (statTps) statTps.innerText = `${tps} tok/s`;
           }
           if (currentState.logs) {
             const lb = document.getElementById('system-logs-box');
             lb.innerHTML = currentState.logs.map(l => `<div>${l}</div>`).join('') || '<div class="text-gray-600">No logs yet.</div>';
           }
         }
+        const cachedCm = localStorage.getItem('ag_last_cm');
+        if (cachedCm) _applyContextModeData(JSON.parse(cachedCm));
+        const cachedAf = localStorage.getItem('ag_last_af');
+        if (cachedAf) _applyAgyFastData(JSON.parse(cachedAf));
       } catch (e) {}
 
       if (window.location.hash === '#analytics') {

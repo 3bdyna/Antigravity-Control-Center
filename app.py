@@ -2153,6 +2153,23 @@ def _run_daemon_inner():
         asar_watchdog = AntigravityAsarWatchdog(check_interval_sec=3.0)
         asar_watchdog.start()
 
+        def _prewarm_analytics_caches():
+            try:
+                get_agy_fast_stats()
+            except Exception:
+                pass
+            try:
+                get_context_mode_stats()
+            except Exception:
+                pass
+            try:
+                if opencode_tracker is not None and get_setting("enable_opencode_tracking", True):
+                    opencode_tracker.get_opencode_status(enabled=True)
+            except Exception:
+                pass
+
+        threading.Thread(target=_prewarm_analytics_caches, daemon=True, name="AnalyticsCachePrewarm").start()
+
         global AUTOPILOT_RUNNING
         AUTOPILOT_RUNNING = False
 
