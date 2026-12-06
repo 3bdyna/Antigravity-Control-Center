@@ -406,13 +406,13 @@ _V1_MESSAGE_SQL = """
 """
 
 _V2_USER_SQL = """
-    SELECT session_id, json_extract(data, '$.text') AS text
+    SELECT session_id, time_updated, json_extract(data, '$.text') AS text
     FROM session_message
     WHERE type = 'user'
 """
 
 _V1_USER_SQL = """
-    SELECT session_id,
+    SELECT session_id, time_updated,
            json_extract(data, '$.text') AS text,
            json_extract(data, '$.content') AS content
     FROM message
@@ -865,7 +865,10 @@ def _ensure_cache(db_path):
         if not state["full_loaded"] or not state["tables"] or tables != state["tables"]:
             _full_load(state, conn, tables)
         else:
-            _incremental_load(state, conn, tables)
+            try:
+                _incremental_load(state, conn, tables)
+            except Exception:
+                _full_load(state, conn, tables)
         state["signature"] = signature
     except sqlite3.Error:
         # Keep the last good snapshot; do not crash the UI thread.

@@ -777,6 +777,36 @@ class TestIncrementalUpdates(OpenCodeTrackerTestBase):
         self.assertGreaterEqual(updated["totals"]["total_generated"], 100)
         conn.close()
 
+    def test_incremental_user_message_refresh(self):
+        conn = self.create_v2_db()
+        t0 = self.now_ms - 10_000
+        self.add_v2_session(conn, "S1", title="worker", created=t0, updated=t0)
+        msg1 = _assistant_v2("M1", "S1", t0, input_tokens=100, output_tokens=20, completed=t0 + 1000, seq=1)
+        self.add_v2_message(conn, msg1[0], msg1[1], "assistant", msg1[5], msg1[4], msg1[2], msg1[3])
+        conn.commit()
+
+        st1 = ot.get_opencode_status(enabled=True, db_path=self.db_path, models_path=self.models_path)
+        self.assertTrue(st1["has_data"])
+        self.assertEqual(st1["swarm_sessions"], 0)
+
+        # Appending a new user message after cold load must succeed via _incremental_load (selecting time_updated)
+        t1 = self.now_ms - 1_000
+        self.add_v2_session(conn, "S2", title="follow-up", created=t1, updated=t1)
+        self.add_v2_message(
+            conn, "U2", "S2", "user", 1,
+            {"time": {"created": t1}, "text": "[SWARM WORKER MODE] run task"},
+            t1, t1 + 50,
+        )
+        msg2 = _assistant_v2("M2", "S2", t1 + 100, input_tokens=200, output_tokens=40, completed=t1 + 900, seq=2)
+        self.add_v2_message(conn, msg2[0], msg2[1], "assistant", msg2[5], msg2[4], msg2[2], msg2[3])
+        conn.commit()
+
+        st2 = ot.get_opencode_status(enabled=True, db_path=self.db_path, models_path=self.models_path)
+        self.assertTrue(st2["has_data"])
+        self.assertEqual(st2["total_sessions"], 2)
+        self.assertEqual(st2["swarm_sessions"], 1)
+        conn.close()
+
 
 class TestActiveWorkers(OpenCodeTrackerTestBase):
     def test_active_worker_detection(self):
