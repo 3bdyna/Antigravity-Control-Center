@@ -380,6 +380,42 @@ let currentState = null;
       }
     }
 
+    let showHiddenAccounts = false;
+
+    function toggleShowHiddenAccounts() {
+      showHiddenAccounts = !showHiddenAccounts;
+      renderAccounts(true);
+    }
+
+    async function toggleHideAccount(email, hide) {
+      const wantHidden = Boolean(hide);
+      try {
+        const res = await fetch('/api/account-meta', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ email, hidden: wantHidden })
+        });
+        const d = await res.json();
+        if (d.ok) {
+          if (currentState && currentState.quotas && currentState.quotas[email]) {
+            currentState.quotas[email].account_meta = d.account_meta || {};
+          }
+          renderAccounts(true);
+          showToast(
+            wantHidden
+              ? `Hidden <strong>${_escHtml(email)}</strong> — use "Show Hidden" to view or restore`
+              : `Restored <strong>${_escHtml(email)}</strong> to Enrolled Accounts`,
+            'info',
+            2600
+          );
+        } else {
+          showToast('Could not update account: ' + (d.error || 'Unknown error'), 'error', 3500);
+        }
+      } catch (e) {
+        showToast('Update failed: ' + e.message, 'error', 3500);
+      }
+    }
+
     function renderAccounts(forceRender = false) {
       if (!currentState) return;
       if (!forceRender && editingMetaEmail) return;
@@ -391,12 +427,45 @@ let currentState = null;
 
       document.getElementById('active-account-text').innerText = active;
       document.getElementById('active-acc-display').innerText = active;
-      document.getElementById('acc-count-badge').innerText = accounts.length;
+
+      const visibleAccounts = [];
+      const hiddenAccounts = [];
+      accounts.forEach(acc => {
+        const meta = (quotas[acc] && quotas[acc].account_meta) || {};
+        if (meta.hidden) hiddenAccounts.push(acc);
+        else visibleAccounts.push(acc);
+      });
+
+      document.getElementById('acc-count-badge').innerText = visibleAccounts.length;
+
+      if (hiddenAccounts.length === 0) {
+        showHiddenAccounts = false;
+      }
+
+      const hiddenToggleBtn = document.getElementById('btn-toggle-hidden-accounts');
+      const hiddenBtnLabel = document.getElementById('hidden-accounts-btn-label');
+      const hiddenSection = document.getElementById('hidden-accounts-section');
+      const hiddenCountBadge = document.getElementById('hidden-acc-count-badge');
+      if (hiddenToggleBtn) {
+        hiddenToggleBtn.classList.toggle('opt-hidden', hiddenAccounts.length === 0);
+        hiddenToggleBtn.style.borderColor = showHiddenAccounts ? 'var(--border-strong)' : '';
+      }
+      if (hiddenBtnLabel) {
+        hiddenBtnLabel.innerText = showHiddenAccounts
+          ? `Hide Hidden (${hiddenAccounts.length})`
+          : `Show Hidden (${hiddenAccounts.length})`;
+      }
+      if (hiddenCountBadge) hiddenCountBadge.innerText = hiddenAccounts.length;
+      if (hiddenSection) {
+        hiddenSection.classList.toggle('opt-hidden', !(showHiddenAccounts && hiddenAccounts.length > 0));
+      }
 
       const grid = document.getElementById('accounts-grid');
       grid.innerHTML = '';
+      const hiddenGrid = document.getElementById('hidden-accounts-grid');
+      if (hiddenGrid) hiddenGrid.innerHTML = '';
 
-      accounts.forEach(acc => {
+      function buildAccountCard(acc, isHiddenCard) {
         const isActive = acc === active;
         const q = quotas[acc] || {};
         const gemini = q.gemini || {};
@@ -404,7 +473,7 @@ let currentState = null;
         const rec = recommendations[acc] || {};
 
         const card = document.createElement('div');
-        card.className = `${isActive ? 'acc-card acc-card-active' : 'acc-card'} p-4 flex flex-col min-h-[224px]`;
+        card.className = `${isActive ? 'acc-card acc-card-active' : 'acc-card'} p-4 flex flex-col min-h-[224px]${isHiddenCard ? ' opacity-80' : ''}`;
 
         let badgeHtml = '';
         const badgeLabel = rec.badge_label || (isActive ? 'Active' : (acc === best ? 'Recommended' : 'Standby'));
@@ -438,6 +507,14 @@ let currentState = null;
             <svg class="w-3 h-3 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
           </button>`;
         }
+
+        const hideBtn = isHiddenCard
+          ? `<button type="button" onclick="toggleHideAccount('${acc}', false)" title="Unhide Account" aria-label="Unhide ${acc}" class="swiss-btn h-6 w-6 swiss-text-sage flex items-center justify-center shrink-0">
+              <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>`
+          : `<button type="button" onclick="toggleHideAccount('${acc}', true)" title="Hide Account" aria-label="Hide ${acc}" class="swiss-btn h-6 w-6 swiss-text-muted flex items-center justify-center shrink-0">
+              <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+            </button>`;
 
         let deleteBtn = '';
         if (!isActive) {
@@ -502,6 +579,7 @@ let currentState = null;
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${actionBtn}
+                ${hideBtn}
                 ${deleteBtn}
               </div>
             </div>
@@ -515,8 +593,18 @@ let currentState = null;
 
           ${limitsHtml}
         `;
-        grid.appendChild(card);
-      });
+        return card;
+      }
+
+      if (visibleAccounts.length === 0 && hiddenAccounts.length > 0) {
+        grid.innerHTML = '<div class="lg:col-span-3 swiss-card p-4 text-xs font-mono swiss-text-muted text-center">All enrolled accounts are hidden — click <strong class="swiss-text-primary">Show Hidden</strong> above to view or restore them.</div>';
+      } else {
+        visibleAccounts.forEach(acc => grid.appendChild(buildAccountCard(acc, false)));
+      }
+
+      if (hiddenGrid && showHiddenAccounts && hiddenAccounts.length > 0) {
+        hiddenAccounts.forEach(acc => hiddenGrid.appendChild(buildAccountCard(acc, true)));
+      }
 
       // Populate Account Selector in Analytics Tab only if changed
       const sel = document.getElementById('analytics-account-select');

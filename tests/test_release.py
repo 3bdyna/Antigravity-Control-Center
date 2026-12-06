@@ -470,6 +470,30 @@ class TestInstallerAndPrivacyGuardrails(unittest.TestCase):
         self.assertIn("_socket.pyd", drag_text)
         self.assertIn("base_library.zip", drag_text)
 
+    def test_account_meta_hidden_persistence(self):
+        import switcher
+        with tempfile.TemporaryDirectory() as tmp:
+            meta_file = str(Path(tmp) / "account_meta.json")
+            with mock.patch.object(switcher, "ensure_dirs"):
+                saved = switcher.update_account_meta(
+                    "user@example.com", custom_plan="PRO", sub_end_date="2026-12-31", meta_file=meta_file
+                )
+                self.assertEqual(saved.get("custom_plan"), "PRO")
+                self.assertFalse(saved.get("hidden", False))
+
+                hidden = switcher.update_account_meta("user@example.com", hidden=True, meta_file=meta_file)
+                self.assertTrue(hidden.get("hidden"))
+                self.assertEqual(hidden.get("custom_plan"), "PRO")
+
+                unhidden = switcher.update_account_meta("user@example.com", hidden=False, meta_file=meta_file)
+                self.assertNotIn("hidden", unhidden)
+                self.assertEqual(unhidden.get("custom_plan"), "PRO")
+
+                only_hidden = switcher.update_account_meta("solo@example.com", hidden=True, meta_file=meta_file)
+                self.assertEqual(only_hidden, {"hidden": True})
+                cleared = switcher.update_account_meta("solo@example.com", hidden=False, meta_file=meta_file)
+                self.assertEqual(cleared, {})
+
 
 if __name__ == "__main__":
     unittest.main()

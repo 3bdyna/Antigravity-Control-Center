@@ -1544,6 +1544,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                     custom_plan=post_data.get("custom_plan"),
                     sub_end_date=post_data.get("sub_end_date"),
                     sub_recurring=post_data.get("sub_recurring"),
+                    hidden=post_data.get("hidden"),
                 )
             except ValueError as e:
                 self.send_json({"error": str(e)}, status_code=400)

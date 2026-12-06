@@ -148,14 +148,30 @@
             </h2>
             <span id="acc-count-badge" class="swiss-badge">0</span>
           </div>
-          <button type="button" onclick="openEnrollModal()" class="swiss-btn-accent h-7 px-3 text-xs">
-            <svg class="w-3.5 h-3.5 mr-2 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            <span>Add Account</span>
-          </button>
+          <div class="flex items-center gap-2">
+            <button type="button" id="btn-toggle-hidden-accounts" onclick="toggleShowHiddenAccounts()" class="swiss-btn h-7 px-2.5 text-xs opt-hidden" title="Show or hide hidden accounts">
+              <svg class="w-3.5 h-3.5 swiss-text-secondary mr-1.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+              <span id="hidden-accounts-btn-label">Show Hidden (0)</span>
+            </button>
+            <button type="button" onclick="openEnrollModal()" class="swiss-btn-accent h-7 px-3 text-xs">
+              <svg class="w-3.5 h-3.5 mr-2 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>Add Account</span>
+            </button>
+          </div>
         </div>
 
         <div id="accounts-grid" class="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
           <!-- Dynamically injected account cards -->
+        </div>
+
+        <div id="hidden-accounts-section" class="opt-hidden space-y-2.5 pt-2 border-t border-hairline">
+          <div class="flex items-center gap-2">
+            <h3 class="swiss-micro-label swiss-text-muted">Hidden Accounts</h3>
+            <span id="hidden-acc-count-badge" class="swiss-badge">0</span>
+          </div>
+          <div id="hidden-accounts-grid" class="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
+            <!-- Dynamically injected hidden account cards -->
+          </div>
         </div>
       </div>
     </section>
@@ -1104,6 +1120,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>

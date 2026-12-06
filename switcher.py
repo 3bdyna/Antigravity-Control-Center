@@ -448,8 +448,8 @@ def load_account_meta(meta_file=None):
         return {}
 
 
-def update_account_meta(email, custom_plan=None, sub_end_date=None, sub_recurring=None, meta_file=None):
-    """Validates and atomically persists custom plan tag and renewal date for an account."""
+def update_account_meta(email, custom_plan=None, sub_end_date=None, sub_recurring=None, hidden=None, meta_file=None):
+    """Validates and atomically persists custom plan tag, renewal date, and hidden flag for an account."""
     if not isinstance(email, str) or not email.strip():
         raise ValueError("Account email is required")
     clean_email = email.strip()
@@ -491,8 +491,13 @@ def update_account_meta(email, custom_plan=None, sub_end_date=None, sub_recurrin
             entry["sub_end_date"] = clean_date
         if sub_recurring is not None:
             entry["sub_recurring"] = clean_recurring
+        if hidden is not None:
+            if bool(hidden):
+                entry["hidden"] = True
+            else:
+                entry.pop("hidden", None)
 
-        if not entry.get("custom_plan") and not entry.get("sub_end_date"):
+        if not entry.get("custom_plan") and not entry.get("sub_end_date") and not entry.get("hidden"):
             data.pop(clean_email, None)
             result = {}
         else:
