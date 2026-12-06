@@ -17,11 +17,11 @@
 
 Hitting model rate limits mid-session or guessing when your Google Antigravity IDE quotas reset breaks flow. Antigravity Control Center solves that with a lightweight Windows system tray daemon (`~20–30 MB` RAM) and an on-demand `PyQtWebEngine` dashboard that frees **100% of Chromium memory** when minimized back to the tray.
 
-- **Multi-Account Switcher for Google Antigravity IDE:** Switch between multiple Google accounts locally without manual re-login to manage model rate limits. Enroll accounts via browser OAuth or snapshot your active profile from Windows Credential Manager, with credentials encrypted locally using **Windows DPAPI (`AGDPAPI1`)** and atomic writes.
+- **Multi-Account Switcher for Google Antigravity IDE:** Switch between multiple Google accounts locally without manual re-login to manage model rate limits. Enroll accounts via browser OAuth or snapshot your active profile from Windows Credential Manager, hide secondary accounts behind a collapsible **Show Hidden** drawer, and store credentials locally with **Windows DPAPI (`AGDPAPI1`)** and atomic writes.
 - **Parallel Real-Time Quota Polling & Usage Monitor:** Concurrently track Antigravity model quotas across accounts with local caching (`quotas_cache.json`) and dynamic Antigravity Hub version detection—monitoring **5-hour cycle** and **weekly quotas** for **Gemini** and **Claude & GPT**, reset countdowns, smart recommendations (`Active`, `Active (Low)`, `Recommended`, `Cooldown`, `Standby`), and optional **Auto-Pilot** switching.
-- **Subscription Tier Badges & Renewal Countdowns:** Automatically detects each account's Google subscription tier (`PRO`, `ULTRA`, `PLUS`, `FREE`) under its email on the dashboard, with 1-click inline editing for optional custom tags (e.g., `Jio`) and subscription end/renewal countdowns (including monthly rollover and expiry warnings, stored locally in `account_meta.json`).
+- **Subscription Tier Badges & Renewal Countdowns:** Automatically detects each account's Google subscription tier (`PRO`, `ULTRA`, `PLUS`, `FREE`) under its email on the dashboard, with 1-click inline editing for optional custom tags (e.g., `Jio`), hide/unhide toggles, and subscription end/renewal countdowns (including monthly rollover and expiry warnings, stored locally in `account_meta.json`).
 - **Live Antigravity IDE Top-Bar Integration:** Automatically displays a live quota indicator pill inside the Antigravity IDE titlebar via `AntigravityAsarWatchdog` (`scripts/auto_patch_antigravity.js` & `scripts/antigravity-drag-daemon.js`) whenever Antigravity IDE and Node.js are installed, while keeping Antigravity's official updater cache (`%LOCALAPPDATA%\antigravity-updater`) untouched.
-- **Local Token & Session Analytics Dashboard (SQLite):** Background transcript watcher persists token usage into local SQLite (`tokens_history.db`, WAL mode) and streams live updates over local SSE (`127.0.0.1:28795`). Track token volume, prompt cache hit rate, I/O ratio, output speed (`tok/s`), 52-week heatmaps, model breakdowns, and subagent fleets, export to **Executive HTML / CSV / JSON / SQLite**, and auto-detect optional companion MCP/plugin tools (**[`context-mode`](https://github.com/mksglu/context-mode)** and **[`agy-fast`](https://github.com/INK-Q/agy-fast)**).
+- **Local Token, Session & OpenCode Go Analytics (SQLite):** Background transcript watcher persists token usage into local SQLite (`tokens_history.db`, WAL mode) and streams live updates over local SSE (`127.0.0.1:28795`). Track token volume, prompt cache hit rate, I/O ratio, separate Antigravity & OpenCode Go decode speeds (`tok/s`), 52-week heatmaps, model breakdowns, and subagent fleets, export to **Executive HTML / CSV / JSON / SQLite**, and auto-detect optional companion tools (**OpenCode Go / DeepSeek**, **[`context-mode`](https://github.com/mksglu/context-mode)**, and **[`agy-fast`](https://github.com/INK-Q/agy-fast)**)—staying completely hidden when not installed.
 - **Security & Privacy First:** All credentials are encrypted locally via Windows DPAPI, guarded by a single-instance low-memory tray daemon, and updated via a stdlib-only SHA-256 auto-updater (`updater.py`) with strict HTTPS, trusted-host redirect validation, and `hmac.compare_digest` verification.
 
 ---
@@ -34,12 +34,17 @@ Always-visible titlebar pill inside Google Antigravity IDE showing active accoun
 ![Antigravity IDE — Live Top-Bar Quota Pill](docs/screenshots/ide-topbar-pill.png)
 
 ### Token Analytics & 52-Week Heatmaps
-Inspect lifetime or per-account usage across **Today**, **Last 7D**, **Month**, **Year**, or **All Time**—including a 52-week coding activity heatmap, token timeline, 24-hour cadence split, model distribution bars, and a live SQL event log.
+Inspect lifetime or per-account usage across **Today**, **Last 7D**, **Month**, **Year**, or **All Time**—combining **Antigravity + OpenCode Go** by default when OpenCode is detected, with separate decode speeds (`tok/s`), workload offload split, live `context-mode` & `agy-fast` savings cards, a 52-week coding activity heatmap, 24-hour cadence split, model distribution bars, and a live SQL event log.
 
 ![Antigravity Control Center — All-Time Token Analytics](docs/screenshots/token-analytics.png)
 
+### OpenCode Go & DeepSeek Telemetry *(Auto-Detected)*
+When local OpenCode data (`~/.local/share/opencode/opencode.db`) is present, Control Center reads it strictly read-only (`?mode=ro`) to surface **OpenCode Go / DeepSeek** decode speed (`tok/s`), Time to First Token (TTFT), prompt cache hit rate, API-equivalent value, tool-call latency breakdown, and turn-by-turn worker inspection. Users without OpenCode (or with tracking disabled in Settings) see zero extra UI clutter.
+
+![Antigravity Control Center — OpenCode Go & DeepSeek Telemetry](docs/screenshots/opencode-go-analytics.png)
+
 ### Session & Subagent Fleet Inspector
-Inspect conversations and background subagent workers turn by turn—monitor context-window headroom before auto-compaction, expand steps for prompt/output/cache breakdowns, check daemon and DPAPI health, and view the system activity log.
+Inspect Antigravity and OpenCode Go conversations and background subagent workers turn by turn—monitor context-window headroom before auto-compaction, expand steps for prompt/output/cache breakdowns, check daemon and DPAPI health, and view the system activity log.
 
 ![Antigravity Control Center — Session & Subagent Fleet Inspector](docs/screenshots/session-fleet-inspector.png)
 
@@ -122,6 +127,7 @@ It is completely optional. When both Google Antigravity IDE and Node.js are inst
 ├── app.py                         # HTTP/SSE (:28795), tray, UI, AsarWatchdog
 ├── switcher.py                    # Parallel quota fetcher & DPAPI switcher
 ├── token_tracker.py               # Transcript watcher & SQLite WAL analytics
+├── opencode_tracker.py            # Read-only OpenCode Go / DeepSeek telemetry
 ├── updater.py                     # HTTPS + SHA-256 GitHub Releases updater
 ├── version.py                     # Version & user-data/update path helpers
 ├── ui_html.py                     # Static loader (source & PyInstaller)
