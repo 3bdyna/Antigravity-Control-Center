@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -980,6 +981,309 @@ class TestCombinedMerges(OpenCodeTrackerTestBase):
         self.assertEqual(hourly[10]["turns"], 3)
         self.assertEqual(hourly[10]["primary_model"], "deepseek-v4.1-flash")
         self.assertEqual(hourly[11]["total_tokens"], 50)
+
+
+class TestOpenCodeGoUsage(OpenCodeTrackerTestBase):
+    TOKEN = "sk-test-secret-token-1234567890"
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self):
+            return self._raw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    def setUp(self):
+        super().setUp()
+        self.auth_path = str(self.root / "auth.json")
+
+    # -- fixtures ----------------------------------------------------------
+
+    def add_credential_table(self, conn, token=None, *, integration_id="opencode-go",
+                             label="Acme Workspace", active=1):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS credential ("
+            " integration_id TEXT, label TEXT, value TEXT, active INTEGER,"
+            " time_updated INTEGER)"
+        )
+        value = {
+            "access": "Bearer " + (token or self.TOKEN),
+            "expires": 1765000000000,
+            "metadata": {
+                "email": "dev@example.com",
+                "orgName": "Acme",
+                "orgID": "org_42",
+                "server": "https://opencode.ai/console",
+            },
+        }
+        conn.execute(
+            "INSERT INTO credential (integration_id, label, value, active, time_updated)"
+            " VALUES (?,?,?,?,?)",
+            (integration_id, label, json.dumps(value), active, int(time.time() * 1000)),
+        )
+        conn.commit()
+
+    def add_go_turn(self, conn):
+        base = self.now_ms - 60_000
+        self.add_v2_session(conn, "G1", title="Go session", provider="opencode-go",
+                            model="deepseek-v4.1-flash", created=base, updated=base,
+                            idle_outcome="succeeded", time_busy=base)
+        msg = _assistant_v2("GM1", "G1", base, input_tokens=1000, output_tokens=100,
+                            reasoning_tokens=100, cache_read=500,
+                            first_token=base + 1000, streamed=base + 3000,
+                            completed=base + 4000, seq=1)
+        self.add_v2_message(conn, msg[0], msg[1], "assistant", msg[5], msg[4],
+                            msg[2], msg[3])
+
+    def usage_payload(self):
+        now = datetime.now(timezone.utc)
+        return {
+            "usage": {
+                "rolling": {
+                    "percent": 42.5,
+                    "status": "ok",
+                    "resetsAt": (now + timedelta(hours=3, minutes=15))
+                    .isoformat().replace("+00:00", "Z"),
+                },
+                "weekly": {
+                    "usagePercent": 80,
+                    "status": "warning",
+                    "resetsAt": (now + timedelta(days=2, hours=4)).isoformat(),
+                },
+                "monthly": {
+                    "percent": 10,
+                    "resetsAt": (now + timedelta(days=20)).isoformat(),
+                },
+            }
+        }
+
+    def usage(self, **kwargs):
+        kwargs.setdefault("db_path", self.db_path)
+        kwargs.setdefault("auth_path", self.auth_path)
+        kwargs.setdefault("models_path", self.models_path)
+        return ot.get_opencode_go_usage(**kwargs)
+
+    # -- tests -------------------------------------------------------------
+
+    def test_disabled_makes_no_sqlite_or_network_calls(self):
+        conn = self.create_v2_db()
+        self.add_go_turn(conn)
+        self.add_credential_table(conn)
+        conn.close()
+        with mock.patch.object(ot.sqlite3, "connect",
+                               side_effect=AssertionError("must not open sqlite")):
+            with mock.patch.object(ot.urllib.request, "urlopen",
+                                   side_effect=AssertionError("must not use network")):
+                res = self.usage(enabled=False)
+        self.assertEqual(res, {"available": False, "detected": False, "enabled": False})
+
+    def test_missing_database_and_auth(self):
+        res = self.usage()
+        self.assertEqual(res, {"available": False, "detected": False, "enabled": True})
+
+    def test_v2_credential_and_http_success(self):
+        conn = self.create_v2_db()
+        self.add_go_turn(conn)
+        self.add_credential_table(conn)
+        conn.close()
+        self.write_models()
+
+        fake = self.FakeResponse(self.usage_payload())
+        with mock.patch.object(ot.urllib.request, "urlopen",
+                               return_value=fake) as mocked:
+            res = self.usage(force_refresh=True)
+
+        self.assertTrue(res["available"])
+        self.assertTrue(res["detected"])
+        self.assertTrue(res["enabled"])
+        self.assertTrue(res["has_credentials"])
+        self.assertEqual(res["email"], "dev@example.com")
+        self.assertEqual(res["org_name"], "Acme")
+        self.assertEqual(res["console_url"], "https://opencode.ai/console/org_42")
+        self.assertEqual(set(res["windows"]), {"rolling", "weekly", "monthly"})
+
+        rolling = res["windows"]["rolling"]
+        self.assertEqual(rolling["percent_used"], 42.5)
+        self.assertEqual(rolling["percent_remaining"], 57.5)
+        self.assertEqual(rolling["status"], "ok")
+        self.assertRegex(rolling["reset_delta"], r"^3h 1[345]m$")
+        self.assertRegex(rolling["reset_local"],
+                         r"^(Tomorrow )?(1[0-2]|[1-9]):[0-5]\d (AM|PM)$")
+
+        weekly = res["windows"]["weekly"]
+        self.assertEqual(weekly["percent_used"], 80.0)
+        self.assertEqual(weekly["status"], "warning")
+        self.assertRegex(weekly["reset_local"], r"^\w{3}, \w{3} \d{1,2}$")
+
+        monthly = res["windows"]["monthly"]
+        self.assertEqual(monthly["percent_used"], 10.0)
+        self.assertRegex(monthly["reset_local"], r"^\w{3} \d{1,2}, \d{4}$")
+
+        local = res["local"]
+        self.assertEqual(local["month_turns"], 1)
+        self.assertEqual(local["month_tokens"], 1200)
+        self.assertEqual(local["month_gross_tokens"], 1700)
+        self.assertEqual(local["month_sessions"], 1)
+        self.assertEqual(local["top_model"], "deepseek-v4.1-flash")
+        self.assertEqual(local["top_model_pct"], 100.0)
+        self.assertEqual(local["decode_tok_s"], 100.0)
+        self.assertEqual(local["active_workers"], 0)
+        self.assertGreater(local["api_equiv_usd"], 0.0)
+        self.assertRegex(res["fetched_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+
+        request = mocked.call_args[0][0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer " + self.TOKEN)
+        dumped = json.dumps(res)
+        self.assertNotIn(self.TOKEN, dumped)
+        self.assertNotIn("Bearer", dumped)
+
+    def test_v1_falls_back_to_auth_json(self):
+        conn = self.create_v1_db()
+        conn.close()
+        with open(self.auth_path, "w", encoding="utf-8") as fh:
+            json.dump({"opencode-go": {"type": "api", "key": self.TOKEN}}, fh)
+
+        fake = self.FakeResponse(self.usage_payload())
+        with mock.patch.object(ot.urllib.request, "urlopen", return_value=fake):
+            res = self.usage(force_refresh=True)
+
+        self.assertTrue(res["available"])
+        self.assertTrue(res["has_credentials"])
+        self.assertEqual(set(res["windows"]), {"rolling", "weekly", "monthly"})
+        self.assertEqual(res["console_url"], "https://opencode.ai/console")
+        self.assertNotIn(self.TOKEN, json.dumps(res))
+
+    def test_http_401_sets_auth_error(self):
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        conn.close()
+
+        err = ot.urllib.error.HTTPError(
+            ot.OPENCODE_GO_USAGE_URL, 401, "Unauthorized", {}, None
+        )
+        with mock.patch.object(ot.urllib.request, "urlopen", side_effect=err):
+            res = self.usage(force_refresh=True)
+
+        self.assertTrue(res["available"])
+        self.assertTrue(res["has_credentials"])
+        self.assertIn("session expired", res["auth_error"])
+        self.assertEqual(res["windows"], {})
+        self.assertIn("local", res)
+        dumped = json.dumps(res)
+        self.assertNotIn(self.TOKEN, dumped)
+
+    def test_network_failure_falls_back_to_stale_cache(self):
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        conn.close()
+
+        fake = self.FakeResponse(self.usage_payload())
+        with mock.patch.object(ot.urllib.request, "urlopen", return_value=fake):
+            first = self.usage(force_refresh=True)
+        self.assertEqual(set(first["windows"]), {"rolling", "weekly", "monthly"})
+        self.assertFalse(first["stale"])
+
+        err = ot.urllib.error.URLError("connection refused")
+        with mock.patch.object(ot.urllib.request, "urlopen", side_effect=err):
+            second = self.usage(force_refresh=True)
+
+        self.assertTrue(second["stale"])
+        self.assertEqual(set(second["windows"]), set(first["windows"]))
+        self.assertEqual(second["windows"]["rolling"]["percent_used"], 42.5)
+        self.assertIn("connection refused", second["error"])
+        self.assertNotIn(self.TOKEN, json.dumps(second))
+
+    def test_allow_network_false_is_non_blocking(self):
+        conn = self.create_v2_db()
+        self.add_go_turn(conn)
+        self.add_credential_table(conn)
+        conn.close()
+        self.write_models()
+
+        with mock.patch.object(ot.urllib.request, "urlopen",
+                               side_effect=AssertionError("must not use network")):
+            res = self.usage(allow_network=False)
+            again = self.usage(allow_network=False)
+
+        for payload in (res, again):
+            self.assertTrue(payload["available"])
+            self.assertTrue(payload["has_credentials"])
+            self.assertEqual(payload["windows"], {})
+            self.assertTrue(payload["loading"])
+            self.assertTrue(payload["needs_refresh"])
+            self.assertFalse(payload["stale"])
+            self.assertIn("local", payload)
+            self.assertEqual(payload["local"]["month_turns"], 1)
+
+    def test_format_usage_window_clamps_and_formats(self):
+        now = datetime(2026, 12, 8, 5, 55, tzinfo=timezone.utc)
+
+        rolled = ot._format_usage_window(
+            {"percent": 150, "resetsAt": (now - timedelta(seconds=5)).isoformat()},
+            "rolling", now,
+        )
+        self.assertEqual(rolled["percent_used"], 100.0)
+        self.assertEqual(rolled["percent_remaining"], 0.0)
+        self.assertEqual(rolled["reset_delta"], "Ready")
+
+        clamped = ot._format_usage_window(
+            {"usagePercent": -4, "resetsAt": (now + timedelta(days=10)).isoformat()},
+            "monthly", now,
+        )
+        self.assertEqual(clamped["percent_used"], 0.0)
+        self.assertEqual(clamped["percent_remaining"], 100.0)
+        self.assertEqual(clamped["reset_delta"], "10d")
+        self.assertRegex(clamped["reset_local"], r"^\w{3} \d{1,2}, \d{4}$")
+
+        minutes = ot._format_usage_window(
+            {"percent": 5, "resets_at": (now + timedelta(minutes=45)).isoformat()},
+            "rolling", now,
+        )
+        self.assertEqual(minutes["reset_delta"], "45m")
+
+        hours = ot._format_usage_window(
+            {"percent": 5, "resetsAt": (now + timedelta(hours=3, minutes=15)).isoformat()},
+            "rolling", now,
+        )
+        self.assertEqual(hours["reset_delta"], "3h 15m")
+
+        exact_hours = ot._format_usage_window(
+            {"percent": 5, "resetsAt": (now + timedelta(hours=5)).isoformat()},
+            "rolling", now,
+        )
+        self.assertEqual(exact_hours["reset_delta"], "5h")
+
+        days = ot._format_usage_window(
+            {"percent": 5, "resetsAt": (now + timedelta(days=2, hours=5)).isoformat()},
+            "weekly", now,
+        )
+        self.assertEqual(days["reset_delta"], "2d 5h")
+        self.assertRegex(days["reset_local"], r"^\w{3}, \w{3} \d{1,2}$")
+
+        exact_days = ot._format_usage_window(
+            {"percent": 5, "resetsAt": (now + timedelta(days=2)).isoformat()},
+            "weekly", now,
+        )
+        self.assertEqual(exact_days["reset_delta"], "2d")
+
+    def test_credential_reader_uses_db_before_auth_file(self):
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        conn.close()
+        with open(self.auth_path, "w", encoding="utf-8") as fh:
+            json.dump({"opencode-go": {"access": "auth-file-token"}}, fh)
+
+        credential = ot._read_opencode_go_credential(
+            db_path=self.db_path, auth_path=self.auth_path
+        )
+        self.assertEqual(credential["token"], self.TOKEN)
+        self.assertEqual(credential["source"], "db")
 
 
 if __name__ == "__main__":

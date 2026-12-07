@@ -134,6 +134,30 @@ def _opencode_status(enabled=True):
 def _opencode_enabled():
     return bool(get_setting("enable_opencode_tracking", True)) and opencode_tracker is not None
 
+
+def _opencode_go_usage(force_refresh=False, allow_network=True):
+    """Safe OpenCode Go usage accessor; never raises into the HTTP thread."""
+    enabled = bool(get_setting("enable_opencode_tracking", True))
+    if opencode_tracker is None:
+        return {"available": False, "detected": False, "enabled": False}
+    try:
+        return opencode_tracker.get_opencode_go_usage(
+            force_refresh=force_refresh,
+            allow_network=allow_network,
+            enabled=enabled,
+        )
+    except Exception as e:
+        try:
+            log_msg(f"[OpenCode] go usage unavailable: {e}")
+        except Exception:
+            pass
+        return {
+            "available": False,
+            "detected": False,
+            "enabled": enabled,
+            "error": "opencode go usage unavailable",
+        }
+
 PORT = 28795
 AUTOPILOT_RUNNING = False
 AUTOPILOT_STATUS_TEXT = "Disabled (Safe Single-Account Mode)"
@@ -846,6 +870,7 @@ class OAuthCallbackHandler(http.server.BaseHTTPRequestHandler):
             threading.Thread(target=lambda: (time.sleep(1.0), self.server.shutdown()), daemon=True).start()
 
 _IS_REFRESHING_BG = False
+_OC_USAGE_REFRESHING = False
 
 class LocalApiHandler(http.server.BaseHTTPRequestHandler):
     cached_status = None
@@ -1063,16 +1088,28 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                     quotas[acc]["account_meta"] = user_meta.get(acc, {})
             active = get_active_email()
             rec_data = evaluate_account_recommendations(active, accounts, quotas)
+            oc_go = {"available": False, "detected": False, "enabled": False}
+            if _opencode_enabled():
+                oc_go = _opencode_go_usage(force_refresh=True, allow_network=True)
             self.send_json({
                 "quotas": quotas,
                 "best": rec_data.get("best", active),
-                "recommendations": rec_data.get("details", {})
+                "recommendations": rec_data.get("details", {}),
+                "opencode_go_usage": oc_go,
             })
             return
 
         # ---- OpenCode / DeepSeek telemetry endpoints (optional module) ----
         if path == "/api/opencode/status":
             self.send_json(_opencode_status(enabled=get_setting("enable_opencode_tracking", True)))
+            return
+
+        if path == "/api/opencode/usage":
+            if not _opencode_enabled():
+                self.send_json({"available": False, "detected": False, "enabled": False})
+                return
+            refresh = qs.get("refresh", ["0"])[0] == "1"
+            self.send_json(_opencode_go_usage(force_refresh=refresh, allow_network=True))
             return
 
         if path == "/api/opencode/summary":
@@ -1707,6 +1744,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def build_status_payload(self, force_refresh=False):
+        global _OC_USAGE_REFRESHING
         now = time.time()
         if not force_refresh and LocalApiHandler.cached_status and (now - LocalApiHandler.last_status_fetch < 3.0):
             return LocalApiHandler.cached_status
@@ -1768,6 +1806,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             pass
 
         patch_state = get_patch_state()
+        oc_go = _opencode_go_usage(force_refresh=False, allow_network=False)
         payload = {
             "active": active,
             "accounts": accounts,
@@ -1784,9 +1823,28 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             "auto_restart_antigravity_on_patch": get_setting("auto_restart_antigravity_on_patch", True),
             "enable_opencode_tracking": get_setting("enable_opencode_tracking", True),
             "opencode": _opencode_status(enabled=get_setting("enable_opencode_tracking", True)),
+            "opencode_go_usage": oc_go,
         }
         LocalApiHandler.cached_status = payload
         LocalApiHandler.last_status_fetch = now
+
+        if (oc_go.get("available") and oc_go.get("has_credentials")
+                and (force_refresh or oc_go.get("loading") or oc_go.get("needs_refresh")
+                     or oc_go.get("stale"))
+                and not _OC_USAGE_REFRESHING):
+            _OC_USAGE_REFRESHING = True
+
+            def _bg_go_usage():
+                global _OC_USAGE_REFRESHING
+                try:
+                    _opencode_go_usage(force_refresh=True, allow_network=True)
+                    LocalApiHandler.cached_status = None
+                    broadcast_status_event()
+                finally:
+                    _OC_USAGE_REFRESHING = False
+
+            threading.Thread(target=_bg_go_usage, daemon=True).start()
+
         return payload
 
 class ReusableThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):

@@ -14,11 +14,17 @@ import os
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 OPENCODE_DB_REL = os.path.join(".local", "share", "opencode", "opencode.db")
 MODELS_CACHE_REL = os.path.join(".cache", "opencode", "models.json")
+OPENCODE_AUTH_REL = os.path.join(".local", "share", "opencode", "auth.json")
+
+OPENCODE_GO_USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
+OPENCODE_GO_CONSOLE_URL = "https://opencode.ai/console"
 
 SOURCE = "opencode"
 DEFAULT_CONTEXT_LIMIT = 128000
@@ -41,6 +47,11 @@ _MODELS_CACHE = {}
 _SUMMARY_CACHE = {}
 _STATUS_CACHE = {}
 
+_GO_USAGE_LOCK = threading.RLock()
+_GO_USAGE_CACHE = {}
+_GO_USAGE_CACHE_AT = {}
+_GO_USAGE_TTL_SEC = 60.0
+
 
 # ---------------------------------------------------------------------------
 # Path helpers
@@ -60,6 +71,11 @@ def get_opencode_models_cache_path(home_dir=None):
     return os.path.join(_home(home_dir), MODELS_CACHE_REL)
 
 
+def get_opencode_auth_path(home_dir=None):
+    """Return the canonical OpenCode ``auth.json`` credential store path."""
+    return os.path.join(_home(home_dir), OPENCODE_AUTH_REL)
+
+
 def clear_cache():
     """Drop all in-memory caches.  Primarily useful for tests."""
     with _LOCK:
@@ -67,6 +83,9 @@ def clear_cache():
         _MODELS_CACHE.clear()
         _SUMMARY_CACHE.clear()
         _STATUS_CACHE.clear()
+    with _GO_USAGE_LOCK:
+        _GO_USAGE_CACHE.clear()
+        _GO_USAGE_CACHE_AT.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -2256,3 +2275,468 @@ def merge_combined_hourly(ag_hr, oc_hr):
             "primary_model": primary,
         })
     return result
+
+
+# ---------------------------------------------------------------------------
+# OpenCode Go live quota / usage
+# ---------------------------------------------------------------------------
+
+def _credential_token(parsed):
+    """Extract a bearer token from a credential blob (first match wins)."""
+    if not isinstance(parsed, dict):
+        return ""
+    for key in ("access", "access_token", "key", "apiKey", "token"):
+        value = parsed.get(key)
+        if not isinstance(value, str):
+            continue
+        token = value.strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        if token:
+            return token
+    return ""
+
+
+def _credential_meta(parsed, label=""):
+    """Pull non-secret account metadata out of a credential blob."""
+    parsed = parsed if isinstance(parsed, dict) else {}
+    metadata = parsed.get("metadata") if isinstance(parsed.get("metadata"), dict) else {}
+    email = str(metadata.get("email") or parsed.get("email") or "")
+    org_name = str(
+        metadata.get("orgName")
+        or metadata.get("org_name")
+        or label
+        or parsed.get("orgName")
+        or ""
+    )
+    org_id = str(
+        metadata.get("orgID")
+        or metadata.get("orgId")
+        or metadata.get("org_id")
+        or parsed.get("orgID")
+        or parsed.get("orgId")
+        or ""
+    )
+    server = str(
+        metadata.get("server")
+        or parsed.get("server")
+        or OPENCODE_GO_CONSOLE_URL
+    )
+    return {
+        "expires_ms": _to_int(parsed.get("expires"), 0),
+        "email": email,
+        "org_name": org_name,
+        "org_id": org_id,
+        "server": server or OPENCODE_GO_CONSOLE_URL,
+    }
+
+
+def _empty_credential():
+    return {
+        "token": "",
+        "expires_ms": 0,
+        "email": "",
+        "org_name": "",
+        "org_id": "",
+        "server": OPENCODE_GO_CONSOLE_URL,
+        "source": "",
+    }
+
+
+def _credential_from_db(db_path):
+    """Read the OpenCode v2 ``credential`` table, strictly read-only."""
+    if not db_path or not os.path.exists(db_path):
+        return {}
+    conn = None
+    rows = []
+    try:
+        conn = _connect_ro(db_path)
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='credential'"
+        ).fetchone()
+        if found:
+            rows = conn.execute(
+                "SELECT integration_id, label, value, active, time_updated FROM credential "
+                "WHERE integration_id IN ('opencode', 'opencode-go') "
+                "ORDER BY COALESCE(active, 0) DESC, COALESCE(time_updated, 0) DESC"
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    for row in rows:
+        parsed = _json_obj(row["value"])
+        token = _credential_token(parsed)
+        if not token:
+            continue
+        result = _credential_meta(parsed, row["label"] or "")
+        result["token"] = token
+        result["source"] = "db"
+        return result
+    return {}
+
+
+def _credential_from_auth_file(auth_path):
+    """Fallback credential reader for OpenCode v1 installations."""
+    if not auth_path or not os.path.exists(auth_path):
+        return {}
+    try:
+        with open(auth_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    for name in ("opencode-go", "opencode"):
+        entry = data.get(name)
+        if not isinstance(entry, dict):
+            continue
+        token = _credential_token(entry)
+        if not token:
+            continue
+        result = _credential_meta(entry, "")
+        result["token"] = token
+        result["source"] = "auth.json"
+        return result
+    return {}
+
+
+def _read_opencode_go_credential(db_path=None, auth_path=None):
+    """Locate the OpenCode Go credential without writing anything to disk.
+
+    The raw token lives only in the returned mapping so the caller can build an
+    Authorization header; it is never logged, persisted, or copied into any
+    public usage payload.
+    """
+    db_path = db_path or get_opencode_db_path()
+    auth_path = auth_path or get_opencode_auth_path()
+    credential = _credential_from_db(db_path) or _credential_from_auth_file(auth_path)
+    if not credential:
+        return _empty_credential()
+    merged = _empty_credential()
+    merged.update(credential)
+    return merged
+
+
+def _parse_reset_datetime(raw):
+    """Parse an ISO-8601 reset timestamp (``Z`` suffix tolerated)."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, (int, float)):
+        ms = _to_int(raw, 0)
+        if ms <= 0:
+            return None
+        try:
+            return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _format_reset_delta(delta_sec):
+    if delta_sec <= 0:
+        return "Ready"
+    if delta_sec < 3600:
+        return f"{max(1, int(delta_sec // 60))}m"
+    if delta_sec < 86400:
+        hours = int(delta_sec // 3600)
+        minutes = int((delta_sec % 3600) // 60)
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    days = int(delta_sec // 86400)
+    hours = int((delta_sec % 86400) // 3600)
+    if delta_sec < 7 * 86400:
+        return f"{days}d {hours}h" if hours else f"{days}d"
+    return f"{days}d"
+
+
+def _format_reset_local(local_dt, kind, now_local):
+    if kind == "rolling":
+        clock = local_dt.strftime("%I:%M %p").lstrip("0")
+        prefix = "Tomorrow " if local_dt.date() > now_local.date() else ""
+        return prefix + clock
+    if kind == "weekly":
+        return f"{local_dt.strftime('%a, %b')} {local_dt.day}"
+    if kind == "monthly":
+        return f"{local_dt.strftime('%b')} {local_dt.day}, {local_dt.year}"
+    return ""
+
+
+def _format_usage_window(win, kind, now_dt=None):
+    """Normalize one usage window into display-friendly fields."""
+    win = win if isinstance(win, dict) else {}
+    percent_raw = win.get("percent")
+    if percent_raw is None:
+        percent_raw = win.get("usagePercent")
+    percent_used = round(min(100.0, max(0.0, _to_float(percent_raw, 0.0))), 1)
+    percent_remaining = round(max(0.0, 100.0 - percent_used), 1)
+    status = str(win.get("status") or "ok")
+
+    now_dt = now_dt or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    reset_local = ""
+    reset_delta = ""
+    resets_at = ""
+    resets_dt = _parse_reset_datetime(win.get("resetsAt") or win.get("resets_at"))
+    if resets_dt is not None:
+        local_dt = resets_dt.astimezone()
+        now_local = now_dt.astimezone()
+        reset_delta = _format_reset_delta((resets_dt - now_dt).total_seconds())
+        reset_local = _format_reset_local(local_dt, kind, now_local)
+        resets_at = resets_dt.isoformat()
+
+    return {
+        "kind": kind,
+        "percent_used": percent_used,
+        "percent_remaining": percent_remaining,
+        "status": status,
+        "resets_at": resets_at,
+        "reset_delta": reset_delta,
+        "reset_local": reset_local,
+    }
+
+
+def _build_local_go_summary(db_path=None, models_path=None):
+    """Condense this month's local OpenCode Go analytics into a small dict."""
+    summary = {}
+    status = {}
+    try:
+        summary = get_opencode_summary(
+            time_range="month",
+            scope="opencode-go",
+            db_path=db_path,
+            models_path=models_path,
+        ) or {}
+    except Exception:
+        summary = {}
+    try:
+        status = get_opencode_status(
+            enabled=True, db_path=db_path, models_path=models_path
+        ) or {}
+    except Exception:
+        status = {}
+
+    totals = summary.get("totals") if isinstance(summary.get("totals"), dict) else {}
+    by_model = summary.get("by_model") if isinstance(summary.get("by_model"), list) else []
+    speed = summary.get("speed") if isinstance(summary.get("speed"), dict) else {}
+
+    top_model = ""
+    top_tokens = 0
+    if by_model:
+        top = by_model[0] if isinstance(by_model[0], dict) else {}
+        top_model = str(top.get("model") or "")
+        top_tokens = _to_int(top.get("total_tokens"), 0)
+    month_tokens = _to_int(totals.get("total_tokens"), 0)
+    top_model_pct = round(top_tokens / month_tokens * 100.0, 1) if month_tokens else 0.0
+
+    return {
+        "month_turns": _to_int(totals.get("total_steps"), 0),
+        "month_tokens": month_tokens,
+        "month_gross_tokens": _to_int(totals.get("gross_tokens"), 0),
+        "month_sessions": _to_int(totals.get("total_sessions"), 0),
+        "api_equiv_usd": round(_to_float(totals.get("api_equiv_usd"), 0.0), 4),
+        "top_model": top_model,
+        "top_model_pct": top_model_pct,
+        "decode_tok_s": round(_to_float(speed.get("decode_tok_s"), 0.0), 2),
+        "active_workers": _to_int(status.get("active_workers"), 0),
+    }
+
+
+def _go_usage_key(db_path, auth_path):
+    return f"{os.path.abspath(db_path)}|{os.path.abspath(auth_path)}"
+
+
+def _local_iso(ts):
+    try:
+        return datetime.fromtimestamp(float(ts)).replace(microsecond=0).isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+
+
+def _go_usage_base_payload(credential, local, console_url, **overrides):
+    payload = {
+        "available": True,
+        "detected": True,
+        "enabled": True,
+        "has_credentials": bool(credential.get("token")),
+        "email": credential.get("email") or "",
+        "org_name": credential.get("org_name") or "",
+        "console_url": console_url,
+        "windows": {},
+        "local": local,
+        "stale": False,
+        "loading": False,
+        "needs_refresh": False,
+        "error": "",
+        "auth_error": "",
+        "fetched_at": "",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
+                          models_path=None, enabled=True, allow_network=True,
+                          timeout=6, usage_url=None):
+    """Return live OpenCode Go quota windows plus local month-to-date usage.
+
+    Strictly read-only.  When ``enabled`` is False no SQLite connection is
+    opened and no network call is made.  The raw credential token never appears
+    in the returned payload.
+    """
+    if not enabled:
+        return {"available": False, "detected": False, "enabled": False}
+
+    db_path = db_path or get_opencode_db_path()
+    auth_path = auth_path or get_opencode_auth_path()
+    models_path = models_path or get_opencode_models_cache_path()
+
+    db_exists = os.path.exists(db_path)
+    auth_exists = os.path.exists(auth_path)
+    if not db_exists and not auth_exists:
+        return {"available": False, "detected": False, "enabled": True}
+
+    credential = _read_opencode_go_credential(db_path=db_path, auth_path=auth_path)
+    token = credential.get("token") or ""
+    server = credential.get("server") or OPENCODE_GO_CONSOLE_URL
+    org_id = credential.get("org_id") or ""
+    console_url = (
+        f"{server.rstrip('/')}/{org_id}" if org_id else OPENCODE_GO_CONSOLE_URL
+    )
+
+    cache_key = _go_usage_key(db_path, auth_path)
+    now_ts = time.time()
+    with _GO_USAGE_LOCK:
+        cached = _GO_USAGE_CACHE.get(cache_key)
+        cached_at = _GO_USAGE_CACHE_AT.get(cache_key, 0.0)
+    cache_age = now_ts - cached_at
+
+    local = _build_local_go_summary(db_path=db_path, models_path=models_path)
+
+    def _remember(payload):
+        with _GO_USAGE_LOCK:
+            _GO_USAGE_CACHE[cache_key] = payload
+            _GO_USAGE_CACHE_AT[cache_key] = now_ts
+        return payload
+
+    def _safe_error(exc):
+        text = str(exc)
+        return text.replace(token, "[redacted]") if token else text
+
+    # Fresh in-memory cache wins unless a forced refresh was requested.
+    if not force_refresh and cached is not None and cache_age < _GO_USAGE_TTL_SEC:
+        result = dict(cached)
+        result["local"] = local
+        with _GO_USAGE_LOCK:
+            _GO_USAGE_CACHE[cache_key] = result
+        return result
+
+    if not allow_network:
+        if cached is not None:
+            result = dict(cached)
+            result["local"] = local
+            if cache_age >= _GO_USAGE_TTL_SEC:
+                result["stale"] = True
+                result["needs_refresh"] = bool(token) and not result.get("auth_error")
+            return result
+        return _remember(_go_usage_base_payload(
+            credential,
+            local,
+            console_url,
+            loading=bool(token),
+            needs_refresh=bool(token),
+        ))
+
+    if not token:
+        return _remember(_go_usage_base_payload(
+            credential,
+            local,
+            console_url,
+            loading=False,
+            needs_refresh=False,
+        ))
+
+    url = usage_url or OPENCODE_GO_USAGE_URL
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": "AntigravityControlCenter/1.0",
+    }
+    request = urllib.request.Request(url, headers=headers, method="GET")
+
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+        data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            windows = dict(cached.get("windows") or {}) if cached else {}
+            return _remember(_go_usage_base_payload(
+                credential,
+                local,
+                console_url,
+                windows=windows,
+                auth_error="OpenCode Go session expired \u2014 sign in via OpenCode",
+                fetched_at=_local_iso(now_ts),
+            ))
+        error_text = _safe_error(exc)
+        windows = dict(cached.get("windows") or {}) if cached else {}
+        return _remember(_go_usage_base_payload(
+            credential,
+            local,
+            console_url,
+            windows=windows,
+            stale=bool(cached),
+            error=error_text,
+        ))
+    except Exception as exc:  # network, TLS, JSON, timeout...
+        error_text = _safe_error(exc)
+        windows = dict(cached.get("windows") or {}) if cached else {}
+        return _remember(_go_usage_base_payload(
+            credential,
+            local,
+            console_url,
+            windows=windows,
+            stale=bool(cached),
+            error=error_text,
+        ))
+
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        usage = data if isinstance(data, dict) else {}
+
+    windows = {}
+    rolling = usage.get("rolling") or usage.get("rolling5h")
+    if isinstance(rolling, dict):
+        windows["rolling"] = _format_usage_window(rolling, "rolling")
+    weekly = usage.get("weekly")
+    if isinstance(weekly, dict):
+        windows["weekly"] = _format_usage_window(weekly, "weekly")
+    monthly = usage.get("monthly")
+    if isinstance(monthly, dict):
+        windows["monthly"] = _format_usage_window(monthly, "monthly")
+
+    return _remember(_go_usage_base_payload(
+        credential,
+        local,
+        console_url,
+        windows=windows,
+        fetched_at=_local_iso(now_ts),
+    ))
+

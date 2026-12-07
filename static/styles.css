@@ -21,8 +21,8 @@
 
   /* Text */
   --text-primary: #f2f0ea;
-  --text-secondary: #a8a59c;
-  --text-muted: #76736b;
+  --text-secondary: #b8b4aa;
+  --text-muted: #8c887f;
 
   /* Primary Accent (Signal Vermilion) */
   --accent: #e55333;
@@ -110,10 +110,10 @@ table th {
 
 .swiss-micro-label {
   font-family: var(--font-sans);
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 700;
   text-transform: uppercase;
-  letter-spacing: 0.065em;
+  letter-spacing: 0.055em;
   color: var(--text-muted);
   line-height: 1.2;
 }
@@ -506,7 +506,7 @@ span svg + span,
 .swiss-kpi-hero {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 22px;
+  font-size: 24px;
   font-weight: 700;
   letter-spacing: -0.02em;
   line-height: 1.15;
@@ -517,7 +517,7 @@ span svg + span,
 .swiss-kpi-sub {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-secondary);
   margin-top: 4px;
 }
@@ -601,7 +601,7 @@ span svg + span,
   background-color: var(--bg-card) !important;
   border: 1px solid var(--border-subtle) !important;
   border-radius: var(--radius-card) !important;
-  padding: 11px 14px;
+  padding: 13px 16px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -704,7 +704,7 @@ span svg + span,
 .cm-strip-val {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 700;
   color: var(--text-primary);
   margin-top: 2px;
@@ -1112,7 +1112,7 @@ span svg + span,
   background-color: var(--bg-card) !important;
   border: 1px solid var(--border-subtle) !important;
   border-radius: var(--radius-card) !important;
-  padding: 11px 14px;
+  padding: 13px 16px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -1258,6 +1258,101 @@ span svg + span,
   flex-wrap: wrap;
   align-items: center;
   margin-top: 2px;
+}
+
+/* ==========================================================================
+   OpenCode Go Usage Card (Accounts dashboard)
+   Chromium 83 / QtWebEngine 5.15 safe: explicit grid breakpoints, no gap
+   dependency for the 3-up quota windows, no :where().
+   ========================================================================== */
+.oc-go-account-card {
+  border-left: 3px solid var(--sage-text) !important;
+  min-width: 0;
+}
+#oc-acc-limits-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  min-width: 0;
+}
+@media (min-width: 640px) {
+  #oc-acc-limits-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.oc-go-window {
+  min-width: 0;
+}
+.oc-go-window-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  min-width: 0;
+}
+.oc-go-window-title {
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.055em;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.oc-go-window-val {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.oc-go-window-track {
+  height: 5px;
+  width: 100%;
+  margin: 6px 0 5px 0;
+  background-color: var(--bg-well);
+  border-radius: var(--radius-micro);
+  overflow: hidden;
+}
+.oc-go-window-fill {
+  height: 100%;
+  border-radius: var(--radius-micro);
+  transition: width 0.25s ease;
+}
+.oc-go-window-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+.oc-go-window-reset {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.oc-go-window-reset span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.oc-go-window-reset svg {
+  width: 10px;
+  height: 10px;
+  margin-right: 5px;
+  flex-shrink: 0;
+}
+.oc-go-window-time {
+  margin-left: 8px;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Respect Reduced Motion */

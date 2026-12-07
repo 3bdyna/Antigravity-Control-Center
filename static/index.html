@@ -173,13 +173,55 @@
             <!-- Dynamically injected hidden account cards -->
           </div>
         </div>
+
+        <!-- OpenCode Go Usage (hidden unless OpenCode telemetry is detected & enabled) -->
+        <div id="opencode-go-accounts-section" class="opt-hidden space-y-2.5 pt-2 border-t border-hairline">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <h2 class="swiss-micro-label swiss-text-secondary">OpenCode Go</h2>
+              <span id="oc-acc-org-badge" class="swiss-badge">Go Plan</span>
+              <span id="oc-acc-workers-badge" class="swiss-badge gap-1">Idle</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span id="oc-acc-renew-badge" class="swiss-badge opt-hidden"></span>
+              <button type="button" id="btn-oc-usage-refresh" onclick="refreshOpenCodeUsage()" title="Refresh OpenCode Go usage" aria-label="Refresh OpenCode Go usage" class="swiss-btn h-7 w-7 flex items-center justify-center shrink-0">
+                <svg id="oc-usage-refresh-icon" class="w-3.5 h-3.5 swiss-text-secondary shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+              </button>
+              <button type="button" id="oc-acc-console-btn" onclick="openOpenCodeConsole()" class="swiss-btn h-7 px-2.5 text-xs shrink-0">
+                <svg class="w-3.5 h-3.5 swiss-text-secondary shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+                <span>Console</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="swiss-card oc-go-account-card p-4 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span id="oc-acc-email" class="font-mono text-xs swiss-text-primary truncate">--</span>
+              <span id="oc-acc-status-note" class="font-mono text-[10.5px] swiss-text-muted whitespace-nowrap">--</span>
+            </div>
+
+            <div id="oc-acc-alert" class="opt-hidden oc-error-note"></div>
+
+            <div id="oc-acc-limits-grid" class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <!-- Dynamically rendered 5-hour / weekly / monthly quota windows -->
+            </div>
+
+            <div class="border-t border-hairline pt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+              <span id="oc-acc-top-model" class="swiss-text-secondary truncate"></span>
+              <div class="flex items-center gap-2">
+                <span id="oc-acc-local-summary" class="swiss-text-muted"></span>
+                <button type="button" onclick="switchTab('analytics')" class="swiss-btn h-6 px-2 text-[10.5px] shrink-0">Analytics &rarr;</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
     <!-- ========================================== -->
     <!-- PAGE 2: TOKEN ANALYTICS & LOGS             -->
     <!-- ========================================== -->
-    <section id="page-analytics" class="hidden space-y-3.5">
+    <section id="page-analytics" class="hidden space-y-4">
 
       <!-- 2. Filter & Export Toolbar -->
       <div class="swiss-card p-2.5 px-3 flex flex-wrap items-center justify-between gap-2.5">
@@ -236,15 +278,15 @@
         <div class="swiss-kpi-card">
           <div class="flex items-center justify-between gap-2">
             <span class="swiss-micro-label" id="kpi-1-label">Total Volume</span>
-            <span class="swiss-badge" id="kpi-1-badge">IN + OUT</span>
+            <span class="swiss-badge" id="kpi-1-badge">VOLUME</span>
           </div>
           <div class="mt-2">
             <div class="swiss-kpi-hero" id="stat-total-tokens">0</div>
-            <div class="swiss-kpi-sub" id="stat-turns-count">0 turns logged</div>
+            <div class="swiss-kpi-sub" id="stat-turns-count">0 turns · 0 sessions</div>
           </div>
           <div class="swiss-kpi-footer">
-            <span>Sessions: <strong id="stat-sessions-count">0</strong></span>
-            <span>Avg Ctx: <strong id="stat-avg-context">0</strong></span>
+            <span>Avg Context</span>
+            <span class="swiss-kpi-foot-val" id="stat-avg-context">0</span>
           </div>
         </div>
 
@@ -252,11 +294,11 @@
         <div class="swiss-kpi-card">
           <div class="flex items-center justify-between gap-2">
             <span class="swiss-micro-label" id="kpi-2-label">Prompt Cache Hit</span>
-            <span class="swiss-badge" id="kpi-2-badge">FAST PATH</span>
+            <span class="swiss-badge" id="kpi-2-badge">CACHE</span>
           </div>
           <div class="mt-2">
             <div class="swiss-kpi-hero" id="stat-cache-ratio">0%</div>
-            <div class="swiss-kpi-sub truncate" id="stat-cache-tokens">0 tokens read from cache</div>
+            <div class="swiss-kpi-sub truncate" id="stat-cache-tokens">0 cached tokens</div>
           </div>
           <div class="swiss-kpi-footer">
             <span id="kpi-2-foot-label">Saved Bandwidth</span>
@@ -268,13 +310,13 @@
         <div class="swiss-kpi-card">
           <div class="flex items-center justify-between gap-2">
             <span class="swiss-micro-label" id="kpi-3-label">I/O Volume Ratio</span>
-            <span class="swiss-badge" id="kpi-3-badge">IN / OUT</span>
+            <span class="swiss-badge" id="kpi-3-badge">I/O</span>
           </div>
           <div class="mt-2 space-y-1.5">
             <div class="swiss-kpi-hero" id="stat-io-ratio">1.0 : 1</div>
             <div class="swiss-io-meta">
-              <span>In: <strong class="swiss-text-primary" id="stat-input-pct">0%</strong></span>
-              <span>Out: <strong class="swiss-text-primary" id="stat-output-pct">0%</strong></span>
+              <span id="kpi-3-meta-left">In: <strong class="swiss-text-primary" id="stat-input-pct">0%</strong></span>
+              <span id="kpi-3-meta-right">Out: <strong class="swiss-text-primary" id="stat-output-pct">0%</strong></span>
             </div>
             <div class="swiss-io-track">
               <div id="stat-input-bar" class="swiss-io-fill-in" style="width: 50%"></div>
@@ -291,7 +333,7 @@
         <div class="swiss-kpi-card">
           <div class="flex items-center justify-between gap-2">
             <span class="swiss-micro-label" id="kpi-4-label">Avg Output Speed</span>
-            <span class="swiss-badge swiss-badge-sage" id="kpi-4-badge">GEN TOK / S</span>
+            <span class="swiss-badge swiss-badge-sage" id="kpi-4-badge">SPEED</span>
           </div>
           <div class="mt-2">
             <div class="swiss-kpi-hero swiss-text-sage" id="stat-tokens-per-sec">0.0 tok/s</div>
@@ -448,7 +490,7 @@
             </div>
           </div>
 
-          <div class="cm-strip cm-strip-4">
+          <div class="cm-strip">
             <div class="cm-strip-cell">
               <div class="swiss-micro-label">Decode Speed</div>
               <div class="cm-strip-val truncate swiss-text-sage" id="oc-decode-tps">0.0 tok/s</div>
@@ -458,10 +500,6 @@
               <div class="cm-strip-val truncate" id="oc-ttft-p50">-- s</div>
             </div>
             <div class="cm-strip-cell">
-              <div class="swiss-micro-label">Reasoning</div>
-              <div class="cm-strip-val truncate" id="oc-reasoning-pct">0.0%</div>
-            </div>
-            <div class="cm-strip-cell">
               <div class="swiss-micro-label">API Value</div>
               <div class="cm-strip-val truncate swiss-text-accent" id="oc-api-value">$0.00</div>
             </div>
@@ -469,11 +507,8 @@
 
           <div class="opt-chart-block">
             <div class="flex items-center justify-between gap-2">
-              <span class="swiss-micro-label truncate">Reasoning vs Visible Output</span>
-              <div class="flex items-center gap-2 shrink-0 text-[10px] font-mono">
-                <span class="swiss-text-secondary" id="oc-reason-tokens-lbl">0 reas</span>
-                <span class="swiss-text-muted" id="oc-vis-tokens-lbl">0 out</span>
-              </div>
+              <span class="swiss-micro-label truncate" id="oc-reason-head">Reasoning &middot; 0.0%</span>
+              <span class="text-[10px] font-mono swiss-text-muted shrink-0" id="oc-reason-tokens-lbl">0 / 0</span>
             </div>
             <div class="oc-split-track">
               <div id="oc-reason-bar" class="oc-split-reason" style="width: 0%"></div>
@@ -482,8 +517,8 @@
           </div>
 
           <div class="text-[10px] font-mono swiss-text-muted opt-card-footer">
-            <span class="opt-footer-left" id="oc-ttft-detail">TTFT p50/p95: --</span>
-            <span class="opt-footer-right" id="oc-reliability-detail">0 turns · 0 errors</span>
+            <span class="opt-footer-left" id="oc-ttft-detail">TTFT p95 --</span>
+            <span class="opt-footer-right" id="oc-reliability-detail">0 turns</span>
           </div>
         </div>
 
@@ -543,43 +578,7 @@
         </div>
       </div>
 
-      <!-- 4c. Combined Master vs Worker Offload Split (Combined mode only) -->
-      <div id="combined-offload-card" class="hidden swiss-card p-3 space-y-2">
-        <div class="flex items-center justify-between border-b border-hairline pb-2">
-          <h3 class="text-xs font-semibold swiss-text-primary flex items-center gap-2">
-            <svg class="w-3.5 h-3.5 swiss-text-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><line x1="8.5" y1="7.5" x2="15.5" y2="16.5"/></svg>
-            <span>Master vs Worker Offload Split</span>
-          </h3>
-          <div class="flex items-center gap-1.5 shrink-0">
-            <span class="swiss-badge swiss-badge-sage" id="comb-ag-share-badge">AGY 0%</span>
-            <span class="swiss-badge swiss-badge-accent" id="comb-oc-share-badge">OC 0%</span>
-          </div>
-        </div>
-
-        <div class="oc-split-track">
-          <div id="comb-ag-bar" class="oc-split-ag" style="width: 50%"></div>
-          <div id="comb-oc-bar" class="oc-split-oc" style="width: 50%"></div>
-        </div>
-
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono">
-          <div class="oc-stat-cell">
-            <div class="swiss-micro-label">Volume Split</div>
-            <div class="swiss-text-primary font-bold mt-0.5" id="comb-volume-split">--</div>
-          </div>
-          <div class="oc-stat-cell">
-            <div class="swiss-micro-label">Turns Split</div>
-            <div class="swiss-text-primary font-bold mt-0.5" id="comb-turns-split">--</div>
-          </div>
-          <div class="oc-stat-cell">
-            <div class="swiss-micro-label">Cache Hit: AGY vs OC</div>
-            <div class="swiss-text-primary font-bold mt-0.5" id="comb-cache-split">--</div>
-          </div>
-          <div class="oc-stat-cell">
-            <div class="swiss-micro-label">Speed: AGY vs OC</div>
-            <div class="swiss-text-primary font-bold mt-0.5" id="comb-speed-split">--</div>
-          </div>
-        </div>
-      </div>
+      <!-- 4c. (Retired) Master vs Worker offload card — split is covered by KPI 1–4 -->
 
       <!-- 5. 52-Week Activity Heatmap -->
       <div class="swiss-card p-3.5 space-y-3">
@@ -678,7 +677,6 @@
                 <svg class="w-4 h-4 swiss-text-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
                 <h3 class="text-xs font-semibold swiss-text-primary">Daily Activity by Hour</h3>
               </div>
-              <p class="text-[10px] swiss-text-muted font-mono mt-0.5">24h token distribution (12 AM – 11 PM local time)</p>
             </div>
             <div class="flex items-center gap-2">
               <span class="text-[11px] swiss-text-secondary font-mono" id="hourly-peak-tok">Peak: -- tok</span>
@@ -1120,6 +1118,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=16"></script>
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

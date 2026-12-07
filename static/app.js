@@ -43,6 +43,28 @@ let currentState = null;
       return (n || 0).toLocaleString();
     }
 
+    // Compact display helper: 1.24B / 9.7M / 188K / 9,420.
+    // Always pair with a title="${fmt(exact)}" tooltip so precision is never lost.
+    function fmtCompact(n) {
+      let v = Number(n);
+      if (!isFinite(v)) return '0';
+      const sign = v < 0 ? '-' : '';
+      v = Math.abs(v);
+      let out;
+      if (v >= 1e9) {
+        out = (v / 1e9).toFixed(2).replace(/\.?0+$/, '') + 'B';
+      } else if (v >= 1e6) {
+        out = (v / 1e6).toFixed(1).replace(/\.0+$/, '') + 'M';
+      } else if (v >= 100e3) {
+        out = Math.round(v / 1e3) + 'K';
+      } else if (v >= 10e3) {
+        out = (v / 1e3).toFixed(1).replace(/\.0+$/, '') + 'K';
+      } else {
+        out = fmt(v);
+      }
+      return sign + out;
+    }
+
     function getPercentColor(pct) {
       if (pct > 50) return 'swiss-text-primary';
       if (pct > 20) return 'text-amber-300';
@@ -679,6 +701,11 @@ let currentState = null;
         if (d && d.quotas) {
           currentState.quotas = d.quotas;
           currentState.best = d.best;
+          if (d.opencode_go_usage) {
+            currentState.opencode_go_usage = d.opencode_go_usage;
+            const settingEnabled = currentState.enable_opencode_tracking !== false;
+            syncOpenCodeVisibility(currentState.opencode || null, settingEnabled);
+          }
           renderAccounts();
           showToast('Quotas refreshed successfully', 'success', 2500);
         }
@@ -760,6 +787,10 @@ let currentState = null;
           currentState ? currentState.opencode : null,
           currentState ? currentState.enable_opencode_tracking !== false : true
         );
+        renderOpenCodeGoAccountCard(
+          currentState ? currentState.opencode_go_usage : null,
+          currentState ? currentState.enable_opencode_tracking !== false : true
+        );
 
         if (currentState.burn_rate !== undefined) {
           const tpm = currentState.burn_rate || 0;
@@ -819,6 +850,7 @@ let currentState = null;
       if (toggleRow) toggleRow.classList.toggle('hidden', !detected);
       const toggle = document.getElementById('settings-opencode-toggle');
       if (toggle) toggle.checked = enabled;
+      renderOpenCodeGoAccountCard((currentState && currentState.opencode_go_usage) || null, enabled);
       const statusLabel = document.getElementById('opencode-tracking-status-label');
       if (statusLabel) {
         statusLabel.innerText = enabled ? 'ON' : 'OFF';
@@ -988,7 +1020,9 @@ let currentState = null;
       }
       if (document.getElementById('cm-tokens-saved')) {
         const tok = d.tokens_saved || 0;
-        document.getElementById('cm-tokens-saved').innerText = tok > 0 ? `~${fmt(tok)}` : '0';
+        const el = document.getElementById('cm-tokens-saved');
+        el.innerText = tok > 0 ? `~${fmtCompact(tok)}` : '0';
+        el.title = `~${fmt(tok)} prompt tokens saved`;
       }
       const cmSavedCell = document.getElementById('cm-saved-cell');
       if (cmSavedCell) {
@@ -1000,17 +1034,26 @@ let currentState = null;
         document.getElementById('cm-bytes-sandboxed').innerText = `${mb} MB`;
       }
       if (document.getElementById('cm-total-calls')) {
-        document.getElementById('cm-total-calls').innerText = fmt(d.total_calls || 0);
+        const calls = Number(d.total_calls || 0);
+        const el = document.getElementById('cm-total-calls');
+        el.innerText = fmtCompact(calls);
+        el.title = `${fmt(calls)} intercepted calls`;
       }
       const cmCallsDetail = document.getElementById('cm-calls-detail');
       if (cmCallsDetail) {
-        const tools = Object.entries(d.by_tool || {}).map(([t, info]) => `${t}: ${info.calls}`).join(' · ');
-        const detailText = tools || 'No intercepted calls';
+        const entries = Object.entries(d.by_tool || {});
+        const detailText = entries.length
+          ? entries.slice(0, 3).map(([t, info]) => `${t}: ${fmtCompact(info.calls)}`).join(' · ')
+          : 'No intercepted calls';
         cmCallsDetail.innerText = detailText;
-        cmCallsDetail.title = detailText;
+        cmCallsDetail.title = entries.length
+          ? entries.map(([t, info]) => `${t}: ${fmt(info.calls)} calls`).join(' · ')
+          : 'No intercepted calls';
       }
       if (document.getElementById('cm-last-updated') && d.last_updated) {
-        document.getElementById('cm-last-updated').innerText = `Last sync: ${d.last_updated}`;
+        const el = document.getElementById('cm-last-updated');
+        el.innerText = `Last sync: ${_shortStamp(d.last_updated)}`;
+        el.title = `Last context-mode sync: ${d.last_updated}`;
       }
       renderContextModeDaily(d);
       updateOptimizerGridVisibility();
@@ -1060,30 +1103,43 @@ let currentState = null;
 
       if (document.getElementById('af-tokens-saved')) {
         const tok = d.tokens_saved || 0;
-        document.getElementById('af-tokens-saved').innerText = tok > 0 ? `~${fmt(tok)}` : '0';
+        const el = document.getElementById('af-tokens-saved');
+        el.innerText = tok > 0 ? `~${fmtCompact(tok)}` : '0';
+        el.title = `~${fmt(tok)} conservative uncached tokens saved`;
       }
       const afSavedCell = document.getElementById('af-saved-cell');
       if (afSavedCell) {
         afSavedCell.title = `Conservative uncached tokens saved: ~${fmt(d.outline_tokens_saved || 0)} tok (outline file-reads avoided) + ~${fmt(d.turn_tokens_saved || 0)} tok (collapsed turn output) · Plus ~${fmt(d.cache_reads_avoided || 0)} cached prefix re-reads avoided`;
       }
       if (document.getElementById('af-batched-ops')) {
-        document.getElementById('af-batched-ops').innerText = fmt(d.batched_ops || 0);
+        const v = Number(d.batched_ops || 0);
+        const el = document.getElementById('af-batched-ops');
+        el.innerText = fmtCompact(v);
+        el.title = `${fmt(v)} batched operations`;
       }
       if (document.getElementById('af-turns-saved')) {
-        document.getElementById('af-turns-saved').innerText = fmt(d.turns_saved || 0);
+        const v = Number(d.turns_saved || 0);
+        const el = document.getElementById('af-turns-saved');
+        el.innerText = fmtCompact(v);
+        el.title = `${fmt(v)} turns saved`;
       }
       if (document.getElementById('af-total-calls')) {
-        document.getElementById('af-total-calls').innerText = fmt(d.total_calls || 0);
+        const v = Number(d.total_calls || 0);
+        const el = document.getElementById('af-total-calls');
+        el.innerText = fmtCompact(v);
+        el.title = `${fmt(v)} total calls`;
       }
 
       const afCallsDetail = document.getElementById('af-calls-detail');
       if (afCallsDetail) {
-        const tools = Object.entries(d.by_tool || {})
-          .map(([t, info]) => `${AGY_FAST_SHORT_NAMES[t] || t}: ${info.calls}`)
-          .join(' · ');
-        const detailText = tools || (d.installed ? 'Ready for batched MCP calls' : 'Plugin not installed');
+        const entries = Object.entries(d.by_tool || {});
+        const detailText = entries.length
+          ? entries.slice(0, 3).map(([t, info]) => `${AGY_FAST_SHORT_NAMES[t] || t}: ${fmtCompact(info.calls)}`).join(' · ')
+          : (d.installed ? 'Ready for batched MCP calls' : 'Plugin not installed');
         afCallsDetail.innerText = detailText;
-        afCallsDetail.title = detailText;
+        afCallsDetail.title = entries.length
+          ? entries.map(([t, info]) => `${AGY_FAST_SHORT_NAMES[t] || t}: ${fmt(info.calls)} calls`).join(' · ')
+          : detailText;
       }
 
       const healthEl = document.getElementById('af-health-detail');
@@ -1095,7 +1151,7 @@ let currentState = null;
         const snaps = d.sessions_with_snapshot || 0;
         healthEl.innerText = errs > 0
           ? `${sessFast} sess · ${spills} spills · ${errs} err`
-          : `${sessFast} sess · ${snaps} snap · ${spills} spills`;
+          : `${sessFast} sess · ${spills} spills`;
         const speedTip = (d.with_fast_tps > 0 && d.baseline_tps > 0)
           ? ` · ${d.with_fast_tps} vs ${d.baseline_tps} tok/s`
           : '';
@@ -1399,22 +1455,22 @@ async function loadAnalytics() {
     function _setKpiChrome(src) {
       const map = {
         antigravity: {
-          l1: 'Total Volume', b1: 'IN + OUT',
-          l2: 'Prompt Cache Hit', b2: 'FAST PATH', f2: 'Saved Bandwidth',
-          l3: 'I/O Volume Ratio', b3: 'IN / OUT',
-          l4: 'Avg Output Speed', b4: 'GEN TOK / S', f4: 'Hourly Burn'
+          l1: 'Total Volume', b1: 'VOLUME',
+          l2: 'Prompt Cache Hit', b2: 'CACHE', f2: 'Saved Bandwidth',
+          l3: 'I/O Volume Ratio', b3: 'I/O',
+          l4: 'Avg Output Speed', b4: 'SPEED', f4: 'Hourly Burn'
         },
         opencode: {
-          l1: 'OpenCode Volume', b1: 'IN + OUT + REAS',
-          l2: 'Cache Hit Rate', b2: 'CACHED', f2: 'Cache Read',
-          l3: 'Reasoning Share', b3: 'REAS / OUT',
-          l4: 'Decode Speed', b4: 'TOK / S', f4: 'Peak Speed'
+          l1: 'OpenCode Volume', b1: 'VOLUME',
+          l2: 'Cache Hit Rate', b2: 'CACHE', f2: 'Saved Bandwidth',
+          l3: 'Reasoning Share', b3: 'REASON',
+          l4: 'Decode Speed', b4: 'SPEED', f4: 'Median'
         },
         combined: {
-          l1: 'Combined Volume', b1: 'AGY + OC',
-          l2: 'Blended Cache Hit', b2: 'AGY + OC', f2: 'Cache Read',
+          l1: 'Combined Volume', b1: 'VOLUME',
+          l2: 'Blended Cache Hit', b2: 'CACHE', f2: 'Cache Split',
           l3: 'Offload Split', b3: 'AGY / OC',
-          l4: 'Antigravity Speed', b4: 'AGY · OC', f4: 'OpenCode Go'
+          l4: 'Antigravity Speed', b4: 'SPEED', f4: 'OpenCode Go'
         }
       };
       const m = map[src] || map.antigravity;
@@ -1434,6 +1490,219 @@ async function loadAnalytics() {
       const n = Number(v || 0);
       if (n >= 1000) return '$' + (n / 1000).toFixed(1) + 'k';
       return '$' + n.toFixed(2);
+    }
+
+    // Short local timestamp (HH:MM) with the full value kept in tooltips.
+    function _shortStamp(v) {
+      if (!v) return '--';
+      const s = String(v);
+      const m = s.match(/(\d{2}:\d{2})/);
+      if (m) return m[1];
+      return s.length > 19 ? s.slice(0, 19) : s;
+    }
+
+    let opencodeGoConsoleUrl = 'https://opencode.ai/console';
+
+    function _ocUsageWindow(label, win, isMonthly, isLoading) {
+      const hasWin = Boolean(win && (win.percent_used !== undefined || win.percent_remaining !== undefined));
+      if (!hasWin) {
+        const stateText = isLoading ? 'Syncing…' : 'Unavailable';
+        return `
+          <div class="oc-go-window">
+            <div class="oc-go-window-head">
+              <span class="oc-go-window-title">${label}</span>
+              <span class="oc-go-window-val swiss-text-muted">--</span>
+            </div>
+            <div class="oc-go-window-track">
+              <div class="oc-go-window-fill" style="width: 0%; background-color: var(--border-subtle);"></div>
+            </div>
+            <div class="oc-go-window-foot">
+              <span class="oc-go-window-reset">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                <span>${stateText}</span>
+              </span>
+              <span class="oc-go-window-time">--</span>
+            </div>
+          </div>
+        `;
+      }
+      const w = win;
+      let used = Number(w.percent_used);
+      if (!isFinite(used)) {
+        const rem = Number(w.percent_remaining);
+        used = isFinite(rem) ? (100 - rem) : 0;
+      }
+      used = Math.max(0, Math.min(100, used));
+      const barWidth = used > 0 ? Math.max(3, used) : 0;
+      const valCls = used >= 85 ? 'swiss-text-accent' : (used >= 60 ? 'text-amber-300' : 'swiss-text-primary');
+      const barColor = used >= 85 ? 'var(--accent)' : (used >= 60 ? 'var(--amber-text)' : 'var(--sage-text)');
+      const delta = w.reset_delta ? String(w.reset_delta) : '';
+      const local = w.reset_local ? String(w.reset_local) : '';
+      const verb = isMonthly ? 'Renews in' : 'Resets in';
+      const resetText = !delta
+        ? 'Reset time n/a'
+        : (delta === 'Ready' ? 'Ready' : `${verb} ${delta}`);
+      return `
+        <div class="oc-go-window">
+          <div class="oc-go-window-head">
+            <span class="oc-go-window-title">${label}</span>
+            <span class="oc-go-window-val ${valCls}" title="${_escHtml(used.toFixed(1))}% of window used">${used.toFixed(0)}% used</span>
+          </div>
+          <div class="oc-go-window-track" title="${_escHtml(used.toFixed(1))}% used · ${_escHtml((100 - used).toFixed(1))}% remaining">
+            <div class="oc-go-window-fill" style="width: ${barWidth}%; background-color: ${barColor};"></div>
+          </div>
+          <div class="oc-go-window-foot">
+            <span class="oc-go-window-reset" title="${_escHtml(resetText)}">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <span>${_escHtml(resetText)}</span>
+            </span>
+            <span class="oc-go-window-time" title="${_escHtml(local || 'Exact reset time unavailable')}">${_escHtml(local || '--')}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderOpenCodeGoAccountCard(usage, settingEnabled) {
+      const section = document.getElementById('opencode-go-accounts-section');
+      if (!section) return;
+      const enabled = settingEnabled !== false && (!usage || usage.enabled !== false);
+      const show = Boolean(usage && usage.available && enabled && usage.detected !== false);
+      section.classList.toggle('opt-hidden', !show);
+      if (!show) return;
+
+      if (usage.console_url) {
+        const cu = String(usage.console_url);
+        if (/^https:\/\/(?:[a-z0-9-]+\.)?opencode\.ai(\/|$)/i.test(cu)) opencodeGoConsoleUrl = cu;
+      }
+
+      const local = usage.local || {};
+      const windows = usage.windows || {};
+
+      const orgBadge = document.getElementById('oc-acc-org-badge');
+      if (orgBadge) {
+        orgBadge.innerText = usage.org_name || 'Go Plan';
+        orgBadge.title = usage.org_name ? `OpenCode Go organization: ${usage.org_name}` : 'OpenCode Go plan';
+      }
+
+      const workers = Number(local.active_workers || 0);
+      const workersBadge = document.getElementById('oc-acc-workers-badge');
+      if (workersBadge) {
+        workersBadge.innerHTML = `<span class="status-dot w-1.5 h-1.5 shrink-0" style="background-color: ${workers > 0 ? 'var(--sage-text)' : 'var(--text-muted)'}; border-radius: 1px;" aria-hidden="true"></span><span>${workers > 0 ? workers + ' Live' : 'Idle'}</span>`;
+        workersBadge.className = workers > 0 ? 'swiss-badge swiss-badge-sage gap-1' : 'swiss-badge gap-1';
+        workersBadge.title = workers > 0 ? `${workers} active OpenCode worker session(s)` : 'No active OpenCode worker sessions';
+      }
+
+      const monthly = windows.monthly || {};
+      const renewBadge = document.getElementById('oc-acc-renew-badge');
+      if (renewBadge) {
+        if (monthly.reset_delta) {
+          renewBadge.innerText = `Renews in ${monthly.reset_delta}`;
+          renewBadge.title = monthly.reset_local ? `Monthly quota renews at ${monthly.reset_local}` : 'Monthly quota renewal window';
+          renewBadge.classList.remove('opt-hidden');
+        } else {
+          renewBadge.classList.add('opt-hidden');
+        }
+      }
+
+      const emailEl = document.getElementById('oc-acc-email');
+      if (emailEl) {
+        emailEl.innerText = usage.email || 'OpenCode Go (local)';
+        emailEl.title = usage.email || 'Local OpenCode Go telemetry';
+      }
+
+      const noteEl = document.getElementById('oc-acc-status-note');
+      if (noteEl) {
+        let note = 'No usage data';
+        if (usage.loading) note = 'Refreshing…';
+        else if (usage.auth_error) note = 'Sign-in required';
+        else if (usage.error) note = 'Refresh failed';
+        else if (usage.stale) note = 'Cached snapshot';
+        else if (usage.fetched_at) note = `Updated ${_shortStamp(usage.fetched_at)}`;
+        noteEl.innerText = note;
+        noteEl.title = usage.fetched_at ? `Fetched at ${usage.fetched_at}` : note;
+      }
+
+      const alertEl = document.getElementById('oc-acc-alert');
+      if (alertEl) {
+        if (usage.auth_error) {
+          alertEl.innerHTML = 'OpenCode Go credentials are missing or expired. Run <strong>opencode auth login</strong>, then refresh.';
+          alertEl.classList.remove('opt-hidden');
+        } else if (usage.error) {
+          alertEl.innerText = `OpenCode Go usage unavailable: ${usage.error}`;
+          alertEl.classList.remove('opt-hidden');
+        } else {
+          alertEl.classList.add('opt-hidden');
+          alertEl.innerText = '';
+        }
+      }
+
+      const grid = document.getElementById('oc-acc-limits-grid');
+      if (grid) {
+        const isLoading = Boolean(usage.loading);
+        grid.innerHTML = _ocUsageWindow('5-Hour Window', windows.rolling, false, isLoading)
+          + _ocUsageWindow('Weekly Limit', windows.weekly, false, isLoading)
+          + _ocUsageWindow('Monthly Limit', windows.monthly, true, isLoading);
+      }
+
+      const topModelEl = document.getElementById('oc-acc-top-model');
+      if (topModelEl) {
+        const topModel = local.top_model ? String(local.top_model) : '';
+        const topPct = Number(local.top_model_pct || 0);
+        if (topModel) {
+          topModelEl.innerText = `Top: ${topModel}${topPct > 0 ? ' · ' + topPct.toFixed(0) + '%' : ''}`;
+          topModelEl.title = `Top model this month: ${topModel}${topPct > 0 ? ` (${topPct.toFixed(1)}% of tokens)` : ''}`;
+        } else {
+          topModelEl.innerText = 'Top: —';
+          topModelEl.title = 'No model usage recorded this month';
+        }
+      }
+
+      const summaryEl = document.getElementById('oc-acc-local-summary');
+      if (summaryEl) {
+        const monthGross = Number(local.month_gross_tokens || 0);
+        const monthTokens = Number(local.month_tokens || 0);
+        const displayTokens = monthGross > 0 ? monthGross : monthTokens;
+        const monthTurns = Number(local.month_turns || 0);
+        summaryEl.innerText = `${fmtCompact(displayTokens)} tok · ${fmt(monthTurns)} turns`;
+        summaryEl.title = `This month: ${fmt(monthTurns)} turns · ${fmt(displayTokens)} total tokens`
+          + `${monthGross > 0 && monthTokens > 0 ? ` (${fmt(monthTokens)} uncached)` : ''}`
+          + ` · ${fmt(local.month_sessions || 0)} sessions`
+          + ` · API-equivalent ${_fmtUsd(local.api_equiv_usd || 0)}`
+          + ` · decode ${_fmtRate(local.decode_tok_s)} tok/s`
+          + ` · ${Number(local.active_workers || 0)} active worker(s)`;
+      }
+    }
+
+    async function refreshOpenCodeUsage() {
+      const icon = document.getElementById('oc-usage-refresh-icon');
+      if (icon) icon.classList.add('animate-spin');
+      try {
+        const res = await fetch('/api/opencode/usage?refresh=1');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const d = await res.json();
+        const usage = (d && d.opencode_go_usage) ? d.opencode_go_usage : d;
+        if (currentState) currentState.opencode_go_usage = usage;
+        const settingEnabled = currentState ? currentState.enable_opencode_tracking !== false : true;
+        renderOpenCodeGoAccountCard(usage, settingEnabled);
+        if (usage && usage.auth_error) {
+          showToast('OpenCode Go sign-in required — credentials missing or expired.', 'error', 4500);
+        } else if (usage && usage.error) {
+          showToast('OpenCode Go usage refresh failed: ' + usage.error, 'error', 4500);
+        } else {
+          showToast('OpenCode Go usage refreshed', 'success', 2500);
+        }
+      } catch (e) {
+        showToast('Failed to refresh OpenCode Go usage: ' + e.message, 'error', 4500);
+      } finally {
+        if (icon) setTimeout(() => icon.classList.remove('animate-spin'), 500);
+      }
+    }
+
+    function openOpenCodeConsole() {
+      const url = /^https:\/\/(?:[a-z0-9-]+\.)?opencode\.ai(\/|$)/i.test(opencodeGoConsoleUrl)
+        ? opencodeGoConsoleUrl
+        : 'https://opencode.ai/console';
+      window.open(url, '_blank');
     }
 
     function _populateOpenCodeModels(models) {
@@ -1483,66 +1752,102 @@ async function loadAnalytics() {
       _setKpiChrome(src);
 
       // Card Totals (shared across all sources)
-      document.getElementById('stat-total-tokens').innerText = fmt(totalTokens);
-      if (src === 'opencode' && Number(tot.gross_tokens || 0) > totalTokens) {
-        document.getElementById('stat-turns-count').innerText = `${fmt(steps)} turns · ${fmt(tot.gross_tokens)} gross`;
-      } else {
-        document.getElementById('stat-turns-count').innerText = `${fmt(steps)} turns logged`;
+      const heroTokensEl = document.getElementById('stat-total-tokens');
+      if (heroTokensEl) {
+        heroTokensEl.innerText = fmtCompact(totalTokens);
+        heroTokensEl.title = `${fmt(totalTokens)} tokens`;
       }
-      document.getElementById('stat-sessions-count').innerText = fmt(sessions);
-      document.getElementById('stat-cache-tokens').innerText = fmt(cache);
+      const turnsSubEl = document.getElementById('stat-turns-count');
+      if (turnsSubEl) {
+        turnsSubEl.innerText = `${fmt(steps)} turns · ${fmt(sessions)} sessions`;
+        const grossNote = (src === 'opencode' && Number(tot.gross_tokens || 0) > totalTokens)
+          ? ` · ${fmt(tot.gross_tokens)} gross tokens`
+          : '';
+        turnsSubEl.title = `${fmt(steps)} turns · ${fmt(sessions)} sessions${grossNote}`;
+      }
+
+      const cacheSubEl = document.getElementById('stat-cache-tokens');
+      if (cacheSubEl) {
+        cacheSubEl.innerText = `${fmtCompact(cache)} cached tokens`;
+        cacheSubEl.title = `${fmt(cache)} cached tokens`;
+      }
 
       const cacheRatio = (inp + cache) > 0 ? ((cache / (inp + cache)) * 100) : 0;
       const cacheRatioVal = typeof tot.cache_hit_rate === 'number' ? tot.cache_hit_rate : cacheRatio;
-      document.getElementById('stat-cache-ratio').innerText = `${cacheRatioVal.toFixed(1)}%`;
-      document.getElementById('stat-quota-saved').innerText = `${fmt(cache)} tok`;
+      const cacheRatioEl = document.getElementById('stat-cache-ratio');
+      if (cacheRatioEl) {
+        cacheRatioEl.innerText = `${cacheRatioVal.toFixed(1)}%`;
+        cacheRatioEl.title = `${cacheRatioVal.toFixed(1)}% cache hit rate`;
+      }
+
+      // KPI 2 footer: split in Combined mode, bandwidth saved in single-source modes
+      const foot2Label = document.getElementById('kpi-2-foot-label');
+      const statSaved = document.getElementById('stat-quota-saved');
+      if (src === 'combined') {
+        if (foot2Label) foot2Label.innerText = 'Cache Split';
+        if (statSaved) {
+          statSaved.innerText = `AGY ${_fmtRate(offload.ag_cache_rate)}% · OC ${_fmtRate(offload.oc_cache_rate)}%`;
+          statSaved.title = `Antigravity cache hit ${_fmtRate(offload.ag_cache_rate)}% · OpenCode Go cache hit ${_fmtRate(offload.oc_cache_rate)}%`;
+        }
+      } else {
+        if (foot2Label) foot2Label.innerText = 'Saved Bandwidth';
+        if (statSaved) {
+          statSaved.innerText = `${fmtCompact(cache)} tok`;
+          statSaved.title = `${fmt(cache)} cached tokens`;
+        }
+      }
 
       const avgCtx = tot.avg_context_per_session !== undefined && tot.avg_context_per_session !== null
         ? Number(tot.avg_context_per_session)
         : (steps > 0 ? Math.round((inp + cache) / Math.max(1, steps)) : 0);
-      document.getElementById('stat-avg-context').innerText = fmt(avgCtx);
+      const avgCtxEl = document.getElementById('stat-avg-context');
+      if (avgCtxEl) {
+        avgCtxEl.innerText = fmtCompact(avgCtx);
+        avgCtxEl.title = `${fmt(avgCtx)} average context tokens per session`;
+      }
 
       const footLeft = document.getElementById('kpi-3-foot-left');
       const footRight = document.getElementById('kpi-3-foot-right');
+      const metaLeft = document.getElementById('kpi-3-meta-left');
+      const metaRight = document.getElementById('kpi-3-meta-right');
+      const barIn = document.getElementById('stat-input-bar');
+      const barOut = document.getElementById('stat-output-bar');
+      const ratioEl = document.getElementById('stat-io-ratio');
 
       if (src === 'antigravity') {
         const inPct = totalTokens > 0 ? ((inp / totalTokens) * 100).toFixed(1) : 0;
         const outPct = totalTokens > 0 ? ((outp / totalTokens) * 100).toFixed(1) : 0;
-        document.getElementById('stat-input-pct').innerText = `${inPct}%`;
-        document.getElementById('stat-output-pct').innerText = `${outPct}%`;
-        document.getElementById('stat-input-bar').style.width = `${inPct}%`;
-        document.getElementById('stat-output-bar').style.width = `${outPct}%`;
-        document.getElementById('stat-input-pct').style.color = '';
-        document.getElementById('stat-output-pct').style.color = '';
-        if (footLeft) footLeft.innerHTML = `In: <strong id="stat-input-tokens">${fmt(inp)}</strong>`;
-        if (footRight) footRight.innerHTML = `Out: <strong id="stat-output-tokens">${fmt(outp)}</strong>`;
+        if (metaLeft) metaLeft.innerHTML = `In: <strong class="swiss-text-primary" id="stat-input-pct">${inPct}%</strong>`;
+        if (metaRight) metaRight.innerHTML = `Out: <strong class="swiss-text-primary" id="stat-output-pct">${outPct}%</strong>`;
+        if (barIn) barIn.style.width = `${inPct}%`;
+        if (barOut) barOut.style.width = `${outPct}%`;
+        if (footLeft) footLeft.innerHTML = `In: <strong title="${fmt(inp)}">${fmtCompact(inp)}</strong>`;
+        if (footRight) footRight.innerHTML = `Out: <strong title="${fmt(outp)}">${fmtCompact(outp)}</strong>`;
         const ioRatio = outp > 0 ? (inp / outp).toFixed(1) : (inp > 0 ? 'inf' : '1.0');
-        document.getElementById('stat-io-ratio').innerText = `${ioRatio} : 1`;
+        if (ratioEl) ratioEl.innerText = `${ioRatio} : 1`;
       } else if (src === 'opencode') {
         const active = reasoning + outp;
         const reasonShare = typeof tot.reasoning_pct === 'number' ? tot.reasoning_pct : (active > 0 ? (reasoning / active) * 100 : 0);
         const visShare = Math.max(0, 100 - reasonShare);
-        document.getElementById('stat-io-ratio').innerText = `${reasonShare.toFixed(1)}%`;
-        document.getElementById('stat-input-pct').innerText = `${reasonShare.toFixed(1)}%`;
-        document.getElementById('stat-output-pct').innerText = `${visShare.toFixed(1)}%`;
-        document.getElementById('stat-input-bar').style.width = `${Math.max(0, Math.min(100, reasonShare))}%`;
-        document.getElementById('stat-output-bar').style.width = `${Math.max(0, Math.min(100, visShare))}%`;
-        document.getElementById('stat-input-pct').style.color = 'var(--amber-text)';
-        document.getElementById('stat-output-pct').style.color = '';
-        if (footLeft) footLeft.innerHTML = `Reas: <strong id="stat-input-tokens">${fmt(reasoning)}</strong>`;
-        if (footRight) footRight.innerHTML = `Out: <strong id="stat-output-tokens">${fmt(outp)}</strong>`;
+        if (ratioEl) ratioEl.innerText = `${reasonShare.toFixed(1)}%`;
+        if (metaLeft) metaLeft.innerHTML = `Reasoning: <strong class="text-amber-300" id="stat-input-pct">${reasonShare.toFixed(1)}%</strong>`;
+        if (metaRight) metaRight.innerHTML = `Visible: <strong class="swiss-text-primary" id="stat-output-pct">${visShare.toFixed(1)}%</strong>`;
+        if (barIn) barIn.style.width = `${Math.max(0, Math.min(100, reasonShare))}%`;
+        if (barOut) barOut.style.width = `${Math.max(0, Math.min(100, visShare))}%`;
+        if (footLeft) footLeft.innerHTML = `Reas: <strong title="${fmt(reasoning)}">${fmtCompact(reasoning)}</strong>`;
+        if (footRight) footRight.innerHTML = `Out: <strong title="${fmt(outp)}">${fmtCompact(outp)}</strong>`;
       } else {
         const agShare = Number(offload.ag_share_pct || 0);
         const ocShare = Number(offload.oc_share_pct || 0);
-        document.getElementById('stat-io-ratio').innerText = `${agShare.toFixed(0)}% : ${ocShare.toFixed(0)}%`;
-        document.getElementById('stat-input-pct').innerText = `AGY ${agShare.toFixed(0)}%`;
-        document.getElementById('stat-output-pct').innerText = `OC ${ocShare.toFixed(0)}%`;
-        document.getElementById('stat-input-bar').style.width = `${Math.max(0, Math.min(100, agShare))}%`;
-        document.getElementById('stat-output-bar').style.width = `${Math.max(0, Math.min(100, ocShare))}%`;
-        document.getElementById('stat-input-pct').style.color = '';
-        document.getElementById('stat-output-pct').style.color = 'var(--sage-text)';
-        if (footLeft) footLeft.innerHTML = `AGY: <strong id="stat-input-tokens">${fmt(offload.ag_tokens || inp)}</strong>`;
-        if (footRight) footRight.innerHTML = `OC: <strong id="stat-output-tokens">${fmt(offload.oc_tokens || outp)}</strong>`;
+        const agTok = Number(offload.ag_tokens || inp);
+        const ocTok = Number(offload.oc_tokens || outp);
+        if (ratioEl) ratioEl.innerText = `${agShare.toFixed(0)}% : ${ocShare.toFixed(0)}%`;
+        if (metaLeft) metaLeft.innerHTML = `AGY <strong class="swiss-text-primary" id="stat-input-pct">${agShare.toFixed(0)}%</strong>`;
+        if (metaRight) metaRight.innerHTML = `OC <strong class="swiss-text-sage" id="stat-output-pct">${ocShare.toFixed(0)}%</strong>`;
+        if (barIn) barIn.style.width = `${Math.max(0, Math.min(100, agShare))}%`;
+        if (barOut) barOut.style.width = `${Math.max(0, Math.min(100, ocShare))}%`;
+        if (footLeft) footLeft.innerHTML = `AGY: <strong title="${fmt(agTok)}">${fmtCompact(agTok)}</strong>`;
+        if (footRight) footRight.innerHTML = `OC: <strong title="${fmt(ocTok)}">${fmtCompact(ocTok)}</strong>`;
       }
 
       // Velocity / speed card — keep Antigravity speed and OpenCode Go speed strictly separate
@@ -1560,18 +1865,25 @@ async function loadAnalytics() {
       const statTpm = document.getElementById('stat-tokens-per-min');
       if (statTpm) {
         if (src === 'opencode') {
-          statTpm.innerText = `median ${_fmtRate(speed.median_tok_s)} · peak ${_fmtRate(peakTps)} tok/s`;
-        } else if (src === 'combined') {
-          statTpm.innerText = `${fmt(tpm)} tok/min · ${fmt(hourly)} tok/h`;
+          statTpm.innerText = `Peak ${_fmtRate(peakTps)} tok/s`;
+          statTpm.title = `Peak ${_fmtRate(peakTps)} tok/s · median ${_fmtRate(speed.median_tok_s)} tok/s`;
         } else {
-          statTpm.innerText = `${fmt(tpm)} tok/min total burn`;
+          statTpm.innerText = `${fmtCompact(Math.round(tpm))} tok/min`;
+          statTpm.title = `${fmt(tpm)} tok/min · ${fmt(hourly)} tok/h`;
         }
       }
       const statHourly = document.getElementById('stat-hourly-burn');
       if (statHourly) {
-        if (src === 'opencode') statHourly.innerText = `${_fmtRate(peakTps)} tok/s`;
-        else if (src === 'combined') statHourly.innerText = `${_fmtRate(ocTps)} tok/s`;
-        else statHourly.innerText = `${fmt(hourly)} tok/h`;
+        if (src === 'opencode') {
+          statHourly.innerText = `${_fmtRate(speed.median_tok_s)} tok/s`;
+          statHourly.title = `Median decode ${_fmtRate(speed.median_tok_s)} tok/s`;
+        } else if (src === 'combined') {
+          statHourly.innerText = `${_fmtRate(ocTps)} tok/s`;
+          statHourly.title = `OpenCode Go ${_fmtRate(ocTps)} tok/s (Antigravity is shown separately: ${_fmtRate(agTps)} tok/s)`;
+        } else {
+          statHourly.innerText = `${fmtCompact(hourly)} tok/h`;
+          statHourly.title = `${fmt(hourly)} tokens in the last hour`;
+        }
       }
 
       // Model selector population for OpenCode
@@ -1583,16 +1895,10 @@ async function loadAnalytics() {
         if (src === 'opencode' || src === 'combined') ocGrid.classList.remove('opt-hidden');
         else ocGrid.classList.add('opt-hidden');
       }
-      const combCard = document.getElementById('combined-offload-card');
-      if (combCard) {
-        if (src === 'combined') combCard.classList.remove('hidden');
-        else combCard.classList.add('hidden');
-      }
       const optGrid = document.getElementById('opt-dual-grid');
       if (optGrid && src === 'opencode') optGrid.classList.add('opt-hidden');
 
       if (src === 'opencode' || src === 'combined') renderOpenCodeTelemetry(data);
-      if (src === 'combined') renderCombinedOffload(data);
 
       // Timeline & Model Split & Events
       renderSvgChart(data.timeline || []);
@@ -1621,7 +1927,6 @@ async function loadAnalytics() {
       setTxt('oc-reliability-badge', (Number(rel.success_rate_pct || 0)).toFixed(1) + '% success');
       setTxt('oc-decode-tps', _fmtRate(decode) + ' tok/s');
       setTxt('oc-ttft-p50', ttft50 > 0 ? ttft50.toFixed(2) + ' s' : '-- s');
-      setTxt('oc-reasoning-pct', (Number(tot.reasoning_pct || 0)).toFixed(1) + '%');
       setTxt('oc-api-value', _fmtUsd(tot.api_equiv_usd || tot.estimated_cost_usd || 0));
 
       const active = reasoning + outp;
@@ -1630,16 +1935,28 @@ async function loadAnalytics() {
       const visBar = document.getElementById('oc-vis-bar');
       if (reasonBar) reasonBar.style.width = `${Math.max(0, Math.min(100, reasonShare))}%`;
       if (visBar) visBar.style.width = `${Math.max(0, Math.min(100, 100 - reasonShare))}%`;
-      setTxt('oc-reason-tokens-lbl', `${fmt(reasoning)} reas`);
-      setTxt('oc-vis-tokens-lbl', `${fmt(outp)} out`);
+      const reasonHead = document.getElementById('oc-reason-head');
+      if (reasonHead) {
+        reasonHead.innerText = `Reasoning · ${reasonShare.toFixed(1)}%`;
+        reasonHead.title = `${reasonShare.toFixed(1)}% reasoning share of reasoning + visible output`;
+      }
+      const reasonCounts = document.getElementById('oc-reason-tokens-lbl');
+      if (reasonCounts) {
+        reasonCounts.innerText = `${fmtCompact(reasoning)} / ${fmtCompact(active)}`;
+        reasonCounts.title = `${fmt(reasoning)} reasoning / ${fmt(active)} reasoning + visible tokens`;
+      }
 
       const ttftDetail = document.getElementById('oc-ttft-detail');
       if (ttftDetail) {
-        ttftDetail.innerText = `TTFT p50 ${ttft50.toFixed(2)}s · p95 ${ttft95.toFixed(2)}s · avg ${ttftAvg.toFixed(2)}s`;
+        ttftDetail.innerText = ttft95 > 0 ? `TTFT p95 ${ttft95.toFixed(2)}s` : 'TTFT p95 --';
+        ttftDetail.title = `TTFT p50 ${ttft50.toFixed(2)}s · p95 ${ttft95.toFixed(2)}s · avg ${ttftAvg.toFixed(2)}s`;
       }
       const relDetail = document.getElementById('oc-reliability-detail');
       if (relDetail) {
-        relDetail.innerText = `${fmt(rel.total_turns || 0)} turns · ${fmt(rel.error_turns || 0)} errors · ${(Number(rel.error_rate_pct || 0)).toFixed(1)}% err`;
+        const turnCount = Number(rel.total_turns || 0);
+        const errCount = Number(rel.error_turns || 0);
+        relDetail.innerText = `${fmt(turnCount)} turns · ${fmt(errCount)} err`;
+        relDetail.title = `${fmt(turnCount)} turns · ${fmt(errCount)} error turns · ${(Number(rel.error_rate_pct || 0)).toFixed(1)}% error rate`;
       }
 
       const workers = (opencodeStatus && Number(opencodeStatus.active_workers)) || 0;
@@ -1650,21 +1967,31 @@ async function loadAnalytics() {
       }
       const avgMs = Number(tools.avg_ms || 0);
       setTxt('oc-tool-avg-ms-badge', avgMs > 0 ? Math.round(avgMs) + ' ms avg' : '-- ms');
-      setTxt('oc-tool-calls', fmt(tools.total_calls || 0));
+      const toolCallsEl = document.getElementById('oc-tool-calls');
+      if (toolCallsEl) {
+        const toolCalls = Number(tools.total_calls || 0);
+        toolCallsEl.innerText = fmtCompact(toolCalls);
+        toolCallsEl.title = `${fmt(toolCalls)} tool calls`;
+      }
       setTxt('oc-swarm-count', fmt(tot.swarm_sessions || tot.total_sessions || 0));
       setTxt('oc-tool-errors', fmt(tools.error_calls || 0));
 
-      const toolList = Array.isArray(tools.by_tool) ? tools.by_tool.slice(0, 6) : [];
+      const allTools = Array.isArray(tools.by_tool) ? tools.by_tool : [];
+      const toolList = allTools.slice(0, 3);
       const toolsDetail = document.getElementById('oc-tools-detail');
       if (toolsDetail) {
         if (toolList.length) {
-          toolsDetail.innerHTML = toolList.map(function (t) {
+          toolsDetail.innerText = toolList.map(function (t) {
+            return (t.tool || 'tool') + ' ×' + fmtCompact(t.calls || 0);
+          }).join(' · ');
+          toolsDetail.title = allTools.map(function (t) {
             const ms = Number(t.avg_ms || 0);
-            const msTag = ms >= 1000 ? ` (${(ms / 1000).toFixed(1)}s)` : (ms > 0 ? ` (${Math.round(ms)}ms)` : '');
-            return _escHtml(t.tool || 'tool') + ' ×' + fmt(t.calls || 0) + msTag;
+            const msTag = ms >= 1000 ? ` (${(ms / 1000).toFixed(1)}s avg)` : (ms > 0 ? ` (${Math.round(ms)}ms avg)` : '');
+            return (t.tool || 'tool') + ' ×' + fmt(t.calls || 0) + msTag;
           }).join(' · ');
         } else {
           toolsDetail.innerText = 'No tool calls logged';
+          toolsDetail.title = 'No tool calls logged';
         }
       }
       setTxt('oc-cache-saved-detail', 'Cache saved ' + _fmtUsd(tot.cache_saved_usd || 0));
@@ -1696,27 +2023,6 @@ async function loadAnalytics() {
         }
       });
     }
-
-    function renderCombinedOffload(data) {
-      if (!data) return;
-      const os = data.offload_split || {};
-      const setTxt = (id, text) => { const el = document.getElementById(id); if (el) el.innerText = text; };
-      const agShare = Number(os.ag_share_pct || 0);
-      const ocShare = Number(os.oc_share_pct || 0);
-
-      setTxt('comb-ag-share-badge', 'AGY ' + agShare.toFixed(0) + '%');
-      setTxt('comb-oc-share-badge', 'OC ' + ocShare.toFixed(0) + '%');
-      const agBar = document.getElementById('comb-ag-bar');
-      const ocBar = document.getElementById('comb-oc-bar');
-      if (agBar) agBar.style.width = `${Math.max(0, Math.min(100, agShare))}%`;
-      if (ocBar) ocBar.style.width = `${Math.max(0, Math.min(100, ocShare))}%`;
-
-      setTxt('comb-volume-split', `${fmt(os.ag_tokens || 0)} / ${fmt(os.oc_tokens || 0)}`);
-      setTxt('comb-turns-split', `${fmt(os.ag_turns || 0)} / ${fmt(os.oc_turns || 0)}`);
-      setTxt('comb-cache-split', `AGY ${_fmtRate(os.ag_cache_rate)}% · OC ${_fmtRate(os.oc_cache_rate)}%`);
-      setTxt('comb-speed-split', `AGY ${_fmtRate(os.ag_tok_s)} · OC ${_fmtRate(os.oc_tok_s)} tok/s`);
-    }
-
 
     // Feature 1: 52-Week GitHub-style Activity Heatmap
     async function loadHeatmapData(acc, force=false) {
@@ -1763,7 +2069,11 @@ async function loadAnalytics() {
         }
       });
 
-      document.getElementById('heatmap-year-tokens').innerText = fmt(totalYearTokens);
+      const yearEl = document.getElementById('heatmap-year-tokens');
+      if (yearEl) {
+        yearEl.innerText = fmtCompact(totalYearTokens);
+        yearEl.title = `${fmt(totalYearTokens)} tokens in the last 52 weeks`;
+      }
       document.getElementById('heatmap-active-days').innerText = fmt(activeDaysCount);
 
       // Compute streak (consecutive active days backwards from today)
@@ -2009,10 +2319,17 @@ async function loadAnalytics() {
       const peakEnd12 = (peakEndHour === 0) ? '12 AM' : (peakEndHour < 12) ? `${peakEndHour} AM` : (peakEndHour === 12) ? '12 PM' : `${peakEndHour - 12} PM`;
 
       const peakBadge = document.getElementById('peak-hour-badge');
-      if (peakBadge) peakBadge.innerText = `Peak: ${peak12} (${String(peakHour).padStart(2, '0')}:00)`;
+      if (peakBadge) {
+        peakBadge.innerText = `Peak: ${peak12}`;
+        peakBadge.title = `Peak hour ${String(peakHour).padStart(2, '0')}:00 (${peak12})`;
+      }
 
       const peakTok = document.getElementById('hourly-peak-tok');
-      if (peakTok) peakTok.innerText = `Peak Vol: ${fmt(peakHourTokens > 0 ? peakHourTokens : 0)} tok`;
+      if (peakTok) {
+        const peakVal = peakHourTokens > 0 ? peakHourTokens : 0;
+        peakTok.innerText = `Peak: ${fmtCompact(peakVal)}`;
+        peakTok.title = `Peak hour volume: ${fmt(peakVal)} tokens`;
+      }
 
       document.getElementById('hourly-night-pct').innerText = `${nightPct}%`;
       document.getElementById('hourly-day-pct').innerText = `${dayPct}%`;
@@ -2097,7 +2414,10 @@ async function loadAnalytics() {
 
       const maxVal = Math.max(...timeline.map(d => d.total_tokens || 0), 1);
       const label = document.getElementById('chart-timeline-label');
-      if (label) label.innerText = `Peak: ${fmt(maxVal)} tok`;
+      if (label) {
+        label.innerText = `Peak: ${fmtCompact(maxVal)}`;
+        label.title = `Peak volume: ${fmt(maxVal)} tokens`;
+      }
 
       const n = timeline.length;
       // Update legend labels to match active grouping (Hourly / Daily / Monthly)
@@ -2212,18 +2532,29 @@ async function loadAnalytics() {
         if (m.source === 'opencode') srcTag = '<span class="oc-source-pill oc-source-pill-oc">OC</span>';
         else if (m.source === 'antigravity') srcTag = '<span class="oc-source-pill oc-source-pill-ag">AGY</span>';
         const metaBits = [];
-        if (Number(m.reasoning_tokens || 0) > 0) metaBits.push(`${fmt(m.reasoning_tokens)} reas`);
-        if (Number(m.cache_hit_rate || 0) > 0) metaBits.push(`${Number(m.cache_hit_rate).toFixed(1)}% cache`);
-        if (Number(m.decode_tok_s || 0) > 0) metaBits.push(`${Number(m.decode_tok_s).toFixed(1)} tok/s`);
+        const metaTitleBits = [];
+        if (Number(m.reasoning_tokens || 0) > 0) {
+          metaBits.push(`${fmtCompact(m.reasoning_tokens)} reas`);
+          metaTitleBits.push(`${fmt(m.reasoning_tokens)} reasoning tokens`);
+        }
+        if (Number(m.cache_hit_rate || 0) > 0) {
+          metaBits.push(`${Number(m.cache_hit_rate).toFixed(1)}% cache`);
+          metaTitleBits.push(`${Number(m.cache_hit_rate).toFixed(1)}% cache hit`);
+        }
+        if (Number(m.decode_tok_s || 0) > 0) {
+          metaBits.push(`${Number(m.decode_tok_s).toFixed(1)} tok/s`);
+          metaTitleBits.push(`${Number(m.decode_tok_s).toFixed(1)} tok/s decode`);
+        }
         const metaText = metaBits.join(' · ');
+        const metaTitle = metaTitleBits.join(' · ');
         const div = document.createElement('div');
         div.className = 'space-y-1.5';
         div.innerHTML = `
           <div class="flex items-center justify-between text-xs gap-2">
             <span class="font-mono ${isTop ? 'swiss-text-primary font-semibold' : 'swiss-text-secondary'} truncate max-w-[160px]" title="${modelLabel}">${modelLabel}${srcTag}</span>
-            <span class="font-mono ${isTop ? 'swiss-text-primary font-semibold' : 'swiss-text-muted'} whitespace-nowrap">${fmt(m.total_tokens)} (${pctLabel})</span>
+            <span class="font-mono ${isTop ? 'swiss-text-primary font-semibold' : 'swiss-text-muted'} whitespace-nowrap" title="${fmt(m.total_tokens)} tokens (${pctLabel})">${fmtCompact(m.total_tokens)} (${pctLabel})</span>
           </div>
-          ${metaText ? `<div class="text-[9px] font-mono swiss-text-muted truncate">${_escHtml(metaText)}</div>` : ''}
+          ${metaText ? `<div class="text-[9px] font-mono swiss-text-muted truncate" title="${_escHtml(metaTitle)}">${_escHtml(metaText)}</div>` : ''}
           <div class="swiss-model-track">
             <div class="${isTop ? 'swiss-model-fill-top' : 'swiss-model-fill-rest'}" style="width: ${barWidth}%"></div>
           </div>
@@ -2307,27 +2638,27 @@ async function loadAnalytics() {
           tr.innerHTML = `
             <td class="swiss-text-muted whitespace-nowrap">${ev.day ? String(ev.day).slice(5) : ''} ${timeStr}</td>
             <td class="swiss-text-secondary truncate max-w-[130px]" title="${modelLabel}">${modelLabel}</td>
-            <td class="text-right swiss-text-secondary">${fmt(ev.input_tokens)}</td>
-            <td class="text-right swiss-text-secondary">${fmt(ev.output_tokens)}</td>
-            <td class="text-right ${cacheClass}">${fmt(cacheVal)}</td>
-            <td class="text-right font-bold swiss-text-primary">${fmt(ev.total_tokens)}</td>
+            <td class="text-right swiss-text-secondary" title="${fmt(ev.input_tokens)}">${fmtCompact(ev.input_tokens)}</td>
+            <td class="text-right swiss-text-secondary" title="${fmt(ev.output_tokens)}">${fmtCompact(ev.output_tokens)}</td>
+            <td class="text-right ${cacheClass}" title="${fmt(cacheVal)}">${fmtCompact(cacheVal)}</td>
+            <td class="text-right font-bold swiss-text-primary" title="${fmt(ev.total_tokens)}">${fmtCompact(ev.total_tokens)}</td>
           `;
         } else {
           const reas = Number(ev.reasoning_tokens || 0);
           const spd = Number(ev.decode_tok_s || 0);
           const ttft = Number(ev.ttft_sec || 0);
           const outCell = reas > 0
-            ? `${fmt(ev.output_tokens)} <span class="swiss-text-muted">/ ${fmt(reas)}</span>`
-            : fmt(ev.output_tokens);
+            ? `${fmtCompact(ev.output_tokens)} <span class="swiss-text-muted" title="${fmt(reas)} reasoning tokens">/ ${fmtCompact(reas)}</span>`
+            : fmtCompact(ev.output_tokens);
           tr.innerHTML = `
             <td class="swiss-text-muted whitespace-nowrap">${ev.day ? String(ev.day).slice(5) : ''} ${timeStr}</td>
             <td class="swiss-text-secondary truncate max-w-[130px]" title="${modelLabel}">${modelLabel}${srcPill}</td>
-            <td class="text-right swiss-text-secondary">${fmt(ev.input_tokens)}</td>
-            <td class="text-right swiss-text-secondary whitespace-nowrap">${outCell}</td>
-            <td class="text-right ${cacheClass}">${fmt(cacheVal)}</td>
+            <td class="text-right swiss-text-secondary" title="${fmt(ev.input_tokens)}">${fmtCompact(ev.input_tokens)}</td>
+            <td class="text-right swiss-text-secondary whitespace-nowrap" title="Out ${fmt(ev.output_tokens)} · Reasoning ${fmt(reas)}">${outCell}</td>
+            <td class="text-right ${cacheClass}" title="${fmt(cacheVal)}">${fmtCompact(cacheVal)}</td>
             <td class="text-right swiss-text-sage whitespace-nowrap">${spd > 0 ? spd.toFixed(1) + ' t/s' : '--'}</td>
             <td class="text-right swiss-text-muted whitespace-nowrap">${ttft > 0 ? ttft.toFixed(2) + 's' : '--'}</td>
-            <td class="text-right font-bold swiss-text-primary">${fmt(ev.total_tokens)}</td>
+            <td class="text-right font-bold swiss-text-primary" title="${fmt(ev.total_tokens)}">${fmtCompact(ev.total_tokens)}</td>
           `;
         }
         frag.appendChild(tr);
@@ -3331,6 +3662,10 @@ async function loadAnalytics() {
           currentState = JSON.parse(cached);
           renderAccounts();
           updateAutopilotUI();
+          renderOpenCodeGoAccountCard(
+            currentState.opencode_go_usage || null,
+            currentState.enable_opencode_tracking !== false
+          );
           if (currentState.burn_rate !== undefined) {
             const tpm = currentState.burn_rate || 0;
             const tps = currentState.tokens_per_sec !== undefined ? currentState.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
