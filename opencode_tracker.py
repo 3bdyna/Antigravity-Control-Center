@@ -2614,6 +2614,8 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
 
     credential = _read_opencode_go_credential(db_path=db_path, auth_path=auth_path)
     token = credential.get("token") or ""
+    if not db_exists and not token:
+        return {"available": False, "detected": False, "enabled": True}
     server = credential.get("server") or OPENCODE_GO_CONSOLE_URL
     org_id = credential.get("org_id") or ""
     console_url = (
@@ -2655,13 +2657,13 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
                 result["stale"] = True
                 result["needs_refresh"] = bool(token) and not result.get("auth_error")
             return result
-        return _remember(_go_usage_base_payload(
+        return _go_usage_base_payload(
             credential,
             local,
             console_url,
             loading=bool(token),
             needs_refresh=bool(token),
-        ))
+        )
 
     if not token:
         return _remember(_go_usage_base_payload(

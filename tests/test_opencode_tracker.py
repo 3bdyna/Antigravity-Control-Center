@@ -1221,6 +1221,13 @@ class TestOpenCodeGoUsage(OpenCodeTrackerTestBase):
             self.assertIn("local", payload)
             self.assertEqual(payload["local"]["month_turns"], 1)
 
+        # Follow-up allow_network=True (without force_refresh) must NOT be stuck on the loading stub
+        fake = self.FakeResponse(self.usage_payload())
+        with mock.patch.object(ot.urllib.request, "urlopen", return_value=fake):
+            live = self.usage(allow_network=True, force_refresh=False)
+        self.assertFalse(live["loading"])
+        self.assertEqual(set(live["windows"]), {"rolling", "weekly", "monthly"})
+
     def test_format_usage_window_clamps_and_formats(self):
         now = datetime(2026, 12, 8, 5, 55, tzinfo=timezone.utc)
 
