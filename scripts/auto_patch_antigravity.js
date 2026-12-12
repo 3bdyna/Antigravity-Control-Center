@@ -8,30 +8,79 @@ const { execSync } = require('child_process');
 
 
 
-const ASAR_PATH = path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'resources', 'app.asar');
+const ASAR_PATH = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Antigravity', 'resources', 'app.asar');
 
-const UNPACKED_PATH = path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'resources', 'app.asar.unpacked');
+const UNPACKED_PATH = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Antigravity', 'resources', 'app.asar.unpacked');
 
-const UPDATER_DIR = path.join(process.env.LOCALAPPDATA, 'antigravity-updater');
+const UPDATER_DIR = path.join(process.env.LOCALAPPDATA || '', 'antigravity-updater');
 
 const MARKER = 'initAntigravityQuotaIndicator';
 
+// Staging + lock live in Control Center's own user state dir, never inside Antigravity's resources/ dir.
+const SWITCHER_STATE_DIR = path.join(os.homedir(), '.gemini', 'antigravity-switcher');
+const STAGE_DIR = path.join(SWITCHER_STATE_DIR, 'asar_stage');
+const STAGED_ASAR_PATH = path.join(STAGE_DIR, 'app.asar.staged');
+const STAGED_UNPACKED_PATH = path.join(STAGE_DIR, 'app.asar.staged.unpacked');
+const STAGE_META_PATH = path.join(STAGE_DIR, 'stage_meta.json');
+const PATCH_LOCK_PATH = path.join(SWITCHER_STATE_DIR, 'asar_patch.lock');
+
+// Optional path overrides (env or explicit function options) so unit tests can use temp paths
+// without ever touching a real Antigravity install. Defaults always remain the constants above.
+function _paths(overrides) {
+    const o = overrides || {};
+    const asarPath = o.asarPath || process.env.AG_ASAR_PATH || ASAR_PATH;
+    const unpackedPath = o.unpackedPath || process.env.AG_ASAR_UNPACKED || UNPACKED_PATH;
+    const stageDir = o.stageDir || process.env.AG_ASAR_STAGE_DIR || STAGE_DIR;
+    const stagedAsarPath = o.stagedAsarPath || path.join(stageDir, 'app.asar.staged');
+    const stagedUnpackedPath = o.stagedUnpackedPath || path.join(stageDir, 'app.asar.staged.unpacked');
+    const stageMetaPath = o.stageMetaPath || path.join(stageDir, 'stage_meta.json');
+    const lockPath = o.lockPath || process.env.AG_ASAR_LOCK || PATCH_LOCK_PATH;
+    return { asarPath, unpackedPath, stageDir, stagedAsarPath, stagedUnpackedPath, stageMetaPath, lockPath };
+}
+
+function _ensureDir(dirPath) {
+    try {
+        fs.mkdirSync(dirPath, { recursive: true });
+    } catch (err) {
+        if (!err || err.code !== 'EEXIST') throw err;
+    }
+}
+
+function _cleanStageDir(p) {
+    try {
+        if (fs.existsSync(p.stagedAsarPath)) fs.rmSync(p.stagedAsarPath, { force: true });
+        if (fs.existsSync(p.stagedUnpackedPath)) fs.rmSync(p.stagedUnpackedPath, { recursive: true, force: true });
+        if (fs.existsSync(p.stageMetaPath)) fs.rmSync(p.stageMetaPath, { force: true });
+    } catch (_) {}
+    try {
+        if (fs.existsSync(p.stageDir) && fs.readdirSync(p.stageDir).length === 0) {
+            fs.rmdirSync(p.stageDir);
+        }
+    } catch (_) {}
+}
 
 
-function isAlreadyPatched() {
 
-    if (!fs.existsSync(ASAR_PATH)) return false;
+function isBufferPatched(buf) {
+    if (!buf) return false;
+    return buf.includes(Buffer.from(MARKER)) &&
+           buf.includes(Buffer.from('lastValidStatus')) &&
+           buf.includes(Buffer.from('control-center:ensure-daemon')) &&
+           buf.includes(Buffer.from('ag-swiss-ui-v5')) &&
+           buf.includes(Buffer.from('.updating.lock')) &&
+           !buf.includes(Buffer.from("'http://127.0.0.1:28795/'"));
+}
+
+
+
+function isAlreadyPatched(overrides) {
+    const p = _paths(overrides);
+
+    if (!fs.existsSync(p.asarPath)) return false;
 
     try {
 
-        const buf = fs.readFileSync(ASAR_PATH);
-
-        return buf.includes(Buffer.from(MARKER)) &&
-               buf.includes(Buffer.from('lastValidStatus')) &&
-               buf.includes(Buffer.from('control-center:ensure-daemon')) &&
-               buf.includes(Buffer.from('ag-swiss-ui-v5')) &&
-               buf.includes(Buffer.from('.updating.lock')) &&
-               !buf.includes(Buffer.from("'http://127.0.0.1:28795/'"));
+        return isBufferPatched(fs.readFileSync(p.asarPath));
 
     } catch (e) {
 
@@ -1021,45 +1070,7 @@ const PRELOAD_INJECTION = `
 
 
 
-function applyDiskPatch(force = false) {
-
-    if (!fs.existsSync(ASAR_PATH)) {
-
-        console.error('Antigravity app.asar not found at: ' + ASAR_PATH);
-
-        return false;
-
-    }
-
-
-
-    if (!force && isAlreadyPatched()) {
-
-        console.log('[AutoPatcher] Already patched. Nothing to do.');
-
-        return true;
-
-    }
-
-
-
-    console.log('[AutoPatcher] Applying beautiful micro-badge top-bar patch...');
-
-
-
-    const tempDir = path.join(os.tmpdir(), 'ag_asar_patch_' + Date.now());
-
-    const patchedAsar = path.join(os.tmpdir(), 'patched_app_' + Date.now() + '.asar');
-
-
-
-    try {
-
-        // 1. Extract
-
-        execSync(`npx --yes asar extract "${ASAR_PATH}" "${tempDir}"`, { stdio: 'ignore' });
-
-
+function _patchExtractedDir(tempDir) {
 
         // 2. Patch preload.js
 
@@ -1177,69 +1188,484 @@ function applyDiskPatch(force = false) {
 
         }
 
-
-
-        // 4. Repack
-
-        execSync(`npx --yes asar pack "${tempDir}" "${patchedAsar}" --unpack-dir "node_modules/chrome-devtools-mcp"`, { stdio: 'ignore' });
-
-
-
-        // 5. Replace app.asar
-
-        fs.copyFileSync(patchedAsar, ASAR_PATH);
-
-
-
-        // 6. Copy unpacked files if generated
-
-        const patchedUnpacked = patchedAsar + '.unpacked';
-
-        if (fs.existsSync(patchedUnpacked)) {
-
-            try {
-
-                fs.cpSync(patchedUnpacked, UNPACKED_PATH, { recursive: true, force: true });
-
-            } catch (_) {}
-
-        }
-
-
-
-        cleanUpdaterCache();
-
-
-
-        console.log('[AutoPatcher] Successfully patched Antigravity app.asar!');
-
-        return true;
-
-    } catch (err) {
-
-        console.error('[AutoPatcher] Patching failed:', err.message);
-
-        return false;
-
-    } finally {
-
-        try {
-
-            if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
-
-            if (fs.existsSync(patchedAsar)) fs.rmSync(patchedAsar, { force: true });
-
-            const pUnpacked = patchedAsar + '.unpacked';
-
-            if (fs.existsSync(pUnpacked)) fs.rmSync(pUnpacked, { recursive: true, force: true });
-
-        } catch (_) {}
-
-    }
-
 }
 
 
+
+// --- ASAR format helpers (pure Node.js Chromium Pickle parsing) ---
+
+function readAsarHeader(asarPath) {
+    const fd = fs.openSync(asarPath, 'r');
+    try {
+        const sizeBuf = Buffer.alloc(16);
+        fs.readSync(fd, sizeBuf, 0, 16, 0);
+        const headerSize = sizeBuf.readUInt32LE(4);
+        const strLen = sizeBuf.readUInt32LE(12);
+        if (!headerSize || !strLen || strLen > 64 * 1024 * 1024) {
+            throw new Error('Invalid ASAR header size');
+        }
+        const strBuf = Buffer.alloc(strLen);
+        fs.readSync(fd, strBuf, 0, strLen, 16);
+        return JSON.parse(strBuf.toString('utf8'));
+    } finally {
+        try { fs.closeSync(fd); } catch (_) {}
+    }
+}
+
+function _walkAsarFiles(node, prefix, out) {
+    const files = (node && node.files) || {};
+    for (const name of Object.keys(files)) {
+        const entry = files[name] || {};
+        const rel = prefix ? prefix + '/' + name : name;
+        if (entry.files) {
+            _walkAsarFiles(entry, rel, out);
+        } else {
+            out.push({ path: rel, unpacked: entry.unpacked === true });
+        }
+    }
+}
+
+function _getAsarEntry(header, relPath) {
+    const parts = String(relPath || '').split('/').filter(Boolean);
+    let node = header;
+    for (const part of parts) {
+        if (!node || !node.files || !node.files[part]) return null;
+        node = node.files[part];
+    }
+    return node || null;
+}
+
+function _listRelativeFiles(rootDir) {
+    const out = [];
+    try {
+        const walk = (dir, prefix) => {
+            const entries = fs.readdirSync(dir, { withFileTypes: true });
+            for (const entry of entries) {
+                const rel = prefix ? prefix + '/' + entry.name : entry.name;
+                if (entry.isDirectory()) {
+                    walk(path.join(dir, entry.name), rel);
+                } else {
+                    out.push(rel);
+                }
+            }
+        };
+        if (fs.existsSync(rootDir)) walk(rootDir, '');
+    } catch (_) {}
+    return out;
+}
+
+function collectUnpackedSpecs(header, options) {
+    const opts = options || {};
+    const p = _paths(opts);
+    const unpackedPath = opts.unpackedPath || p.unpackedPath;
+    const tempDir = opts.tempDir || null;
+
+    const allFiles = [];
+    _walkAsarFiles(header, '', allFiles);
+    const allPaths = new Set(allFiles.map((f) => f.path));
+    const unpackedSet = new Set();
+    for (const f of allFiles) {
+        if (f.unpacked) unpackedSet.add(f.path);
+    }
+
+    // Preserve anything already unpacked on disk (fixes icon.ico losing its unpacked flag).
+    if (unpackedPath && fs.existsSync(unpackedPath)) {
+        for (const rel of _listRelativeFiles(unpackedPath)) {
+            if (allPaths.size === 0 || allPaths.has(rel)) {
+                if (!tempDir || fs.existsSync(path.join(tempDir, rel))) {
+                    unpackedSet.add(rel);
+                }
+            }
+        }
+    }
+
+    const unpackedFiles = Array.from(unpackedSet).sort();
+    const unpackedLookup = new Set(unpackedFiles);
+
+    // Find topmost directories where every contained file is unpacked.
+    const candidates = new Set();
+    for (const rel of unpackedFiles) {
+        const parts = rel.split('/');
+        for (let i = 1; i < parts.length; i++) {
+            candidates.add(parts.slice(0, i).join('/'));
+        }
+    }
+    const fullyUnpackedDirs = [];
+    for (const dir of candidates) {
+        const prefix = dir + '/';
+        const under = Array.from(allPaths).filter((f) => f.startsWith(prefix));
+        if (under.length > 0 && under.every((f) => unpackedLookup.has(f))) {
+            fullyUnpackedDirs.push(dir);
+        }
+    }
+    fullyUnpackedDirs.sort();
+    const topDirs = [];
+    for (const dir of fullyUnpackedDirs) {
+        if (topDirs.some((t) => dir === t || dir.startsWith(t + '/'))) continue;
+        topDirs.push(dir);
+    }
+
+    // Fallback: always keep the MCP bundle unpacked when it exists in the extracted tree.
+    const mcpDir = 'node_modules/chrome-devtools-mcp';
+    const mcpCovered = topDirs.some((dir) => mcpDir === dir || mcpDir.startsWith(dir + '/'));
+    if (!mcpCovered && tempDir && fs.existsSync(path.join(tempDir, mcpDir))) {
+        topDirs.push(mcpDir);
+    }
+
+    const standaloneFiles = unpackedFiles.filter((rel) => !topDirs.some((dir) => rel.startsWith(dir + '/')));
+
+    return {
+        files: unpackedFiles,
+        dirs: topDirs,
+        standaloneFiles: standaloneFiles,
+    };
+}
+
+function _braceList(items) {
+    if (!items || items.length === 0) return '';
+    if (items.length === 1) return items[0];
+    return '{' + items.join(',') + '}';
+}
+
+function buildPackArgs(tempDir, patchedAsar, specs) {
+    const args = [`"${tempDir}"`, `"${patchedAsar}"`];
+    const dirs = (specs && specs.dirs) || [];
+    const files = (specs && specs.standaloneFiles) || [];
+    if (dirs.length > 0) {
+        args.push(`--unpack-dir "${_braceList(dirs)}"`);
+    }
+    if (files.length > 0) {
+        args.push(`--unpack "${_braceList(files)}"`);
+    }
+    return args;
+}
+
+function verifyPatchedAsar(asarPath, expectedUnpackedFiles) {
+    try {
+        if (!fs.existsSync(asarPath)) return false;
+        const stat = fs.statSync(asarPath);
+        if (!stat.isFile() || stat.size <= 1024) return false;
+
+        const header = readAsarHeader(asarPath);
+        if (!_getAsarEntry(header, 'dist/preload.js')) return false;
+        if (!_getAsarEntry(header, 'dist/ipcHandlers.js')) return false;
+        if (!isBufferPatched(fs.readFileSync(asarPath))) return false;
+
+        const required = expectedUnpackedFiles || [];
+        for (const rel of required) {
+            const entry = _getAsarEntry(header, rel);
+            if (!entry) continue;
+            if (entry.unpacked !== true) {
+                console.warn('[AutoPatcher] Verification: expected unpacked file was packed: ' + rel);
+                return false;
+            }
+        }
+        return true;
+    } catch (err) {
+        console.warn('[AutoPatcher] Verification failed for ' + asarPath + ': ' + (err && err.message));
+        return false;
+    }
+}
+
+
+
+function isAntigravityProcessRunning() {
+    if (process.platform !== 'win32') return false;
+    try {
+        const out = execSync('tasklist /FI "IMAGENAME eq Antigravity.exe" /NH', {
+            encoding: 'utf8',
+            windowsHide: true,
+            timeout: 4000,
+        });
+        return /antigravity\.exe/i.test(out || '');
+    } catch (err) {
+        // Fail safe: if we cannot detect processes, never risk clobbering a live app.asar.
+        console.warn('[AutoPatcher] Process detection failed; assuming Antigravity is running:', err && err.message);
+        return true;
+    }
+}
+
+function stagePatch(force = false, overrides) {
+    const p = _paths(overrides);
+
+    if (!fs.existsSync(p.asarPath)) {
+        console.error('[AutoPatcher] Antigravity app.asar not found at: ' + p.asarPath);
+        return { ok: false, status: 'missing' };
+    }
+
+    if (!force && isAlreadyPatched({ asarPath: p.asarPath })) {
+        _cleanStageDir(p);
+        console.log('[AutoPatcher] Already patched. Nothing to do.');
+        return { ok: true, status: 'already_patched' };
+    }
+
+    let stat;
+    try {
+        stat = fs.statSync(p.asarPath);
+    } catch (err) {
+        console.error('[AutoPatcher] Could not stat app.asar:', err && err.message);
+        return { ok: false, status: 'error' };
+    }
+    const sourceMtimeMs = stat.mtimeMs;
+    const sourceSize = stat.size;
+
+    // Reuse a still-valid staged build from a previous run.
+    if (!force && fs.existsSync(p.stageMetaPath) && fs.existsSync(p.stagedAsarPath)) {
+        try {
+            const prev = JSON.parse(fs.readFileSync(p.stageMetaPath, 'utf8'));
+            if (prev &&
+                Math.abs(Number(prev.sourceMtimeMs) - sourceMtimeMs) < 2 &&
+                Number(prev.sourceSize) === sourceSize &&
+                verifyPatchedAsar(p.stagedAsarPath)) {
+                console.log('[AutoPatcher] Staged patch already ready.');
+                return { ok: true, status: 'staged' };
+            }
+        } catch (_) {}
+    }
+
+    console.log('[AutoPatcher] Applying beautiful micro-badge top-bar patch...');
+
+    const tempDir = path.join(os.tmpdir(), 'ag_asar_patch_' + Date.now() + '_' + process.pid);
+    const patchedAsar = path.join(os.tmpdir(), 'patched_app_' + Date.now() + '_' + process.pid + '.asar');
+
+    try {
+        _cleanStageDir(p);
+        _ensureDir(p.stageDir);
+
+        // 1. Extract (strictly read-only on the live app.asar)
+        execSync(`npx --yes asar extract "${p.asarPath}" "${tempDir}"`, { stdio: 'ignore', windowsHide: true, timeout: 45000 });
+
+        // 2. + 3. Patch preload.js and ipcHandlers.js in the extracted tree
+        _patchExtractedDir(tempDir);
+
+        // 4. Repack, preserving every unpacked dir + file discovered from the header/disk
+        const header = readAsarHeader(p.asarPath);
+        const specs = collectUnpackedSpecs(header, { unpackedPath: p.unpackedPath, tempDir: tempDir });
+        const packArgs = buildPackArgs(tempDir, patchedAsar, specs);
+        execSync(`npx --yes asar pack ${packArgs.join(' ')}`, { stdio: 'ignore', windowsHide: true, timeout: 45000 });
+
+        if (!verifyPatchedAsar(patchedAsar, specs.files)) {
+            throw new Error('Staged app.asar failed verification');
+        }
+
+        // 5. Move the verified build into the staging area (never touch the live app.asar)
+        fs.copyFileSync(patchedAsar, p.stagedAsarPath);
+        const patchedUnpacked = patchedAsar + '.unpacked';
+        if (fs.existsSync(patchedUnpacked)) {
+            try { fs.rmSync(p.stagedUnpackedPath, { recursive: true, force: true }); } catch (_) {}
+            fs.cpSync(patchedUnpacked, p.stagedUnpackedPath, { recursive: true, force: true });
+        }
+
+        fs.writeFileSync(
+            p.stageMetaPath,
+            JSON.stringify({ sourceMtimeMs: sourceMtimeMs, sourceSize: sourceSize, createdAt: Date.now() }, null, 2),
+            'utf8'
+        );
+
+        cleanUpdaterCache();
+        console.log('[AutoPatcher] Successfully staged patched Antigravity app.asar!');
+        return { ok: true, status: 'staged' };
+    } catch (err) {
+        console.error('[AutoPatcher] Patching failed:', err && err.message);
+        _cleanStageDir(p);
+        return { ok: false, status: 'error' };
+    } finally {
+        try {
+            if (fs.existsSync(tempDir)) fs.rmSync(tempDir, { recursive: true, force: true });
+            if (fs.existsSync(patchedAsar)) fs.rmSync(patchedAsar, { force: true });
+            const pUnpacked = patchedAsar + '.unpacked';
+            if (fs.existsSync(pUnpacked)) fs.rmSync(pUnpacked, { recursive: true, force: true });
+        } catch (_) {}
+    }
+}
+
+function applyStagedPatch(overrides) {
+    const p = _paths(overrides);
+
+    if (isAntigravityProcessRunning()) {
+        console.error('[AutoPatcher] Refusing to overwrite app.asar while Antigravity.exe is running.');
+        return false;
+    }
+
+    if (!fs.existsSync(p.asarPath)) {
+        console.error('[AutoPatcher] Antigravity app.asar not found at: ' + p.asarPath);
+        return false;
+    }
+
+    if (isAlreadyPatched({ asarPath: p.asarPath })) {
+        _cleanStageDir(p);
+        console.log('[AutoPatcher] Already patched. Nothing to do.');
+        return true;
+    }
+
+    if (!fs.existsSync(p.stageMetaPath) || !fs.existsSync(p.stagedAsarPath)) {
+        console.error('[AutoPatcher] No staged patch available to apply.');
+        return false;
+    }
+
+    let meta = null;
+    try {
+        meta = JSON.parse(fs.readFileSync(p.stageMetaPath, 'utf8'));
+    } catch (_) {
+        meta = null;
+    }
+
+    let stat;
+    try {
+        stat = fs.statSync(p.asarPath);
+    } catch (err) {
+        console.error('[AutoPatcher] Could not stat app.asar:', err && err.message);
+        return false;
+    }
+
+    const fresh = meta &&
+        Math.abs(Number(meta.sourceMtimeMs) - stat.mtimeMs) < 2 &&
+        Number(meta.sourceSize) === stat.size;
+    if (!fresh) {
+        _cleanStageDir(p);
+        console.error('[AutoPatcher] Staged patch is stale (app.asar changed since staging).');
+        return false;
+    }
+
+    if (!verifyPatchedAsar(p.stagedAsarPath)) {
+        _cleanStageDir(p);
+        console.error('[AutoPatcher] Staged patch failed verification.');
+        return false;
+    }
+
+    const tmpTarget = p.asarPath + '.cc-tmp';
+    const bakTarget = p.asarPath + '.cc-bak';
+    const originalMoved = { value: false };
+
+    try {
+        fs.copyFileSync(p.stagedAsarPath, tmpTarget);
+        if (!verifyPatchedAsar(tmpTarget)) {
+            throw new Error('Temporary asar copy failed verification');
+        }
+
+        try { fs.rmSync(bakTarget, { force: true }); } catch (_) {}
+
+        fs.renameSync(p.asarPath, bakTarget);
+        originalMoved.value = true;
+
+        try {
+            fs.renameSync(tmpTarget, p.asarPath);
+        } catch (err) {
+            try { fs.renameSync(bakTarget, p.asarPath); } catch (_) {}
+            originalMoved.value = false;
+            try { fs.rmSync(tmpTarget, { force: true }); } catch (_) {}
+            throw err;
+        }
+
+        try { fs.rmSync(bakTarget, { force: true }); } catch (_) {}
+    } catch (err) {
+        if (originalMoved.value) {
+            try {
+                if (!fs.existsSync(p.asarPath) && fs.existsSync(bakTarget)) {
+                    fs.renameSync(bakTarget, p.asarPath);
+                }
+            } catch (_) {}
+        }
+        try { fs.rmSync(tmpTarget, { force: true }); } catch (_) {}
+        console.error('[AutoPatcher] Applying staged patch failed:', err && err.message);
+        return false;
+    }
+
+    if (fs.existsSync(p.stagedUnpackedPath)) {
+        try {
+            fs.cpSync(p.stagedUnpackedPath, p.unpackedPath, { recursive: true, force: true });
+        } catch (_) {}
+    }
+
+    _cleanStageDir(p);
+    cleanUpdaterCache();
+    console.log('[AutoPatcher] Successfully patched Antigravity app.asar!');
+    return true;
+}
+
+function _sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withPatchLock(fn, overrides) {
+    const p = _paths(overrides);
+
+    try { _ensureDir(path.dirname(p.lockPath)); } catch (_) {}
+
+    const acquire = () => {
+        try {
+            const fd = fs.openSync(p.lockPath, 'wx');
+            try {
+                fs.writeSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+            } finally {
+                fs.closeSync(fd);
+            }
+            return true;
+        } catch (err) {
+            if (err && err.code === 'EEXIST') return false;
+            throw err;
+        }
+    };
+
+    const isStale = () => {
+        try {
+            const raw = fs.readFileSync(p.lockPath, 'utf8');
+            const info = JSON.parse(raw || '{}');
+            const ts = Number(info.ts) || 0;
+            if (ts && (Date.now() - ts) > 180000) return true;
+            const pid = Number(info.pid) || 0;
+            if (pid > 0) {
+                try {
+                    process.kill(pid, 0);
+                } catch (err) {
+                    if (err && err.code === 'ESRCH') return true;
+                }
+            }
+            return false;
+        } catch (_) {
+            return true;
+        }
+    };
+
+    let acquired = acquire();
+    if (!acquired && isStale()) {
+        try { fs.unlinkSync(p.lockPath); } catch (_) {}
+        acquired = acquire();
+    }
+    if (!acquired) {
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && !acquired) {
+            await _sleepMs(200);
+            acquired = acquire();
+            if (!acquired && isStale()) {
+                try { fs.unlinkSync(p.lockPath); } catch (_) {}
+                acquired = acquire();
+            }
+        }
+    }
+
+    if (!acquired) {
+        console.log('[AutoPatcher] Another patch operation is already in progress; skipping.');
+        return false;
+    }
+
+    try {
+        return await fn();
+    } finally {
+        try { fs.unlinkSync(p.lockPath); } catch (_) {}
+    }
+}
+
+function applyDiskPatch(force = false, overrides) {
+    if (isAntigravityProcessRunning()) {
+        console.log('[AutoPatcher] Antigravity is running; staging patch safely without modifying live app.asar.');
+        return stagePatch(force, overrides).ok;
+    }
+    const staged = stagePatch(force, overrides);
+    if (!staged.ok) return false;
+    if (staged.status === 'already_patched') return true;
+    return applyStagedPatch(overrides);
+}
 
 async function isAntigravityRunning() {
 
@@ -1468,8 +1894,19 @@ async function injectLiveCDP() {
 
 
 async function applyPatch(force = false) {
-    const isLiveOnly = process.argv.includes('--live');
-    const isDiskOnly = process.argv.includes('--disk');
+    const argv = process.argv;
+    const isLiveOnly = argv.includes('--live');
+    const isDiskOnly = argv.includes('--disk');
+    const isStageOnly = argv.includes('--stage');
+    const isApplyStaged = argv.includes('--apply-staged');
+
+    if (isStageOnly) {
+        return withPatchLock(() => stagePatch(force).ok);
+    }
+
+    if (isApplyStaged) {
+        return withPatchLock(() => applyStagedPatch());
+    }
 
     let liveOk = false;
     if (!isDiskOnly) {
@@ -1485,7 +1922,28 @@ async function applyPatch(force = false) {
         return liveOk;
     }
 
-    return applyDiskPatch(force);
+    if (!force && isAlreadyPatched()) {
+        console.log('[AutoPatcher] Already patched. Nothing to do.');
+        return true;
+    }
+
+    return withPatchLock(() => {
+        if (isAntigravityProcessRunning()) {
+            // NEVER overwrite a live app.asar: stage only, apply once Antigravity closes.
+            const res = stagePatch(force);
+            if (res.ok) {
+                console.log('[AutoPatcher] Antigravity is running; staged patch safely without modifying live app.asar.');
+            }
+            return res.ok;
+        }
+
+        const res = stagePatch(force);
+        if (!res.ok) return false;
+        if (res.status === 'staged') {
+            return applyStagedPatch();
+        }
+        return true;
+    });
 }
 
 
@@ -1508,7 +1966,25 @@ if (require.main === module) {
 
 
 
-module.exports = { isAlreadyPatched, applyPatch, applyDiskPatch, injectLiveCDP, isAntigravityRunning, ASAR_PATH };
+module.exports = {
+    isAlreadyPatched,
+    isBufferPatched,
+    applyPatch,
+    applyDiskPatch,
+    stagePatch,
+    applyStagedPatch,
+    readAsarHeader,
+    collectUnpackedSpecs,
+    buildPackArgs,
+    verifyPatchedAsar,
+    injectLiveCDP,
+    isAntigravityRunning,
+    isAntigravityProcessRunning,
+    ASAR_PATH,
+    STAGE_DIR,
+    STAGED_ASAR_PATH,
+    STAGE_META_PATH,
+};
 
 
 

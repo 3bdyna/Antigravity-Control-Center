@@ -18,6 +18,7 @@ import urllib.parse
 import urllib.error
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 USERPROFILE = os.environ.get("USERPROFILE", "")
 APPDATA = os.environ.get("APPDATA", "")
@@ -993,73 +994,392 @@ def clear_session_cache():
                 pass
     return cleaned
 
-def restart_antigravity():
-    """
-    Terminates running Antigravity IDE instances, cleans session locks,
-    and launches a fresh Antigravity IDE process with the active account.
-
-    IMPORTANT: Never pass `/T` (tree-kill) to `taskkill /IM Antigravity.exe`.
-    When Control Center is launched from Antigravity's top bar or drag daemon,
-    `AntigravityControlCenter.exe` is inside `Antigravity.exe`'s Windows process
-    tree, so `/T` kills Control Center itself mid-switch before Antigravity
-    can be relaunched.
-    """
+def find_antigravity_exe():
+    """Locate the installed Antigravity IDE executable, preferring the canonical per-user install."""
     candidates = [
-        os.path.join(LOCALAPPDATA, "Programs", "antigravity", "Antigravity.exe"),
-        os.path.join(os.environ.get("ProgramFiles", "C:\\Program Files"), "antigravity", "Antigravity.exe"),
-        os.path.join(os.environ.get("ProgramFiles(x86)", "C:\\Program Files (x86)"), "antigravity", "Antigravity.exe"),
+        os.path.join(LOCALAPPDATA, "Programs", "Antigravity", "Antigravity.exe"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Antigravity", "Antigravity.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), "Antigravity", "Antigravity.exe"),
     ]
-    exe_path = None
     for cand in candidates:
         if cand and os.path.exists(cand):
-            exe_path = cand
-            break
-    if not exe_path:
-        exe_path = shutil.which("antigravity") or shutil.which("Antigravity.exe")
+            if os.name == "nt":
+                try:
+                    return str(Path(cand).resolve())
+                except Exception:
+                    return cand
+            return cand
+    which = shutil.which("antigravity") or shutil.which("Antigravity.exe")
+    if which and os.path.exists(which):
+        if os.name == "nt":
+            try:
+                return str(Path(which).resolve())
+            except Exception:
+                return which
+        return which
+    return None
 
-    flags = 0x08000000 if os.name == 'nt' else 0  # CREATE_NO_WINDOW
 
-    # 1. Terminate Antigravity IDE & language server processes directly (NO /T tree-kill)
-    for img in ("Antigravity.exe", "language_server_windows_x64.exe", "language_server.exe"):
+_LAUNCH_ENV_KEYS_TO_STRIP = frozenset({
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "_MEIPASS",
+    "_MEIPASS2",
+    "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "QML_IMPORT_PATH",
+    "QT_QPA_PLATFORM_PLUGIN_PATH",
+    "QTWEBENGINE_RESOURCES_PATH",
+    "QTWEBENGINE_LOCALES_PATH",
+    "QTWEBENGINEPROCESS_PATH",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+})
+
+_CERT_ENV_KEYS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+
+
+def build_clean_launch_env(base_env=None):
+    """Return a scrubbed environment for relaunching Antigravity outside Control Center's runtime."""
+    env = dict(os.environ if base_env is None else base_env)
+    frozen = bool(getattr(sys, "frozen", False))
+
+    scrub_dirs = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        scrub_dirs.append(meipass)
+    if frozen:
+        try:
+            scrub_dirs.append(os.path.dirname(sys.executable))
+        except Exception:
+            pass
+    for value in list(env.values()):
+        if not isinstance(value, str) or not value:
+            continue
+        if "antigravitycontrolcenter" not in value.lower():
+            continue
+        for segment in value.split(os.pathsep):
+            if segment and "antigravitycontrolcenter" in segment.lower():
+                scrub_dirs.append(segment)
+
+    normalized_scrub = []
+    for candidate_dir in scrub_dirs:
+        if not candidate_dir:
+            continue
+        try:
+            normalized = os.path.normpath(os.path.abspath(candidate_dir))
+        except Exception:
+            continue
+        if normalized and normalized not in normalized_scrub:
+            normalized_scrub.append(normalized)
+
+    sep = os.sep
+
+    def _inside_scrubbed(path_value):
+        if not isinstance(path_value, str) or not path_value:
+            return False
+        try:
+            normalized = os.path.normpath(os.path.abspath(path_value))
+        except Exception:
+            return False
+        lower = normalized.lower()
+        if "antigravitycontrolcenter" in lower:
+            return True
+        for scrubbed in normalized_scrub:
+            scrubbed_lower = scrubbed.lower()
+            if lower == scrubbed_lower or lower.startswith(scrubbed_lower + sep):
+                return True
+        return False
+
+    # Remove PyInstaller/Qt/Python runtime keys outright (case-insensitive on Windows).
+    remove_keys = set(_LAUNCH_ENV_KEYS_TO_STRIP)
+    if frozen:
+        remove_keys.add("PYTHONUTF8")
+    for key in list(env.keys()):
+        if key.upper() in remove_keys:
+            env.pop(key, None)
+
+    # Drop CA bundles only when they point inside Control Center's own runtime.
+    for key in list(env.keys()):
+        if key.upper() in _CERT_ENV_KEYS and _inside_scrubbed(env.get(key)):
+            env.pop(key, None)
+
+    # Scrub PATH while preserving the original key casing (e.g. "PATH" vs "Path").
+    for key in list(env.keys()):
+        if key.upper() != "PATH":
+            continue
+        raw = env.get(key) or ""
+        kept = []
+        for segment in raw.split(os.pathsep):
+            if not segment:
+                continue
+            if _inside_scrubbed(segment):
+                continue
+            kept.append(segment)
+        env[key] = os.pathsep.join(kept)
+
+    return env
+
+
+def _list_windows_processes():
+    """Fast Win32 process snapshot (name/parent path) with image paths only for relevant candidates."""
+    if os.name != "nt":
+        return []
+    procs = []
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", ctypes.c_uint32),
+                ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_uint32),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32FirstW.restype = ctypes.c_int
+        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32NextW.restype = ctypes.c_int
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        path_names = {
+            "antigravity.exe",
+            "installer.exe",
+            "uninstall antigravity.exe",
+            "language_server.exe",
+            "language_server_windows_x64.exe",
+            "antigravity-x64.exe",
+            "antigravity-arm64.exe",
+            "antigravity-ia32.exe",
+        }
+
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return []
+
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                name = entry.szExeFile or ""
+                pid = int(entry.th32ProcessID)
+                ppid = int(entry.th32ParentProcessID)
+                image_path = ""
+                if name.lower() in path_names:
+                    h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                    if h_proc:
+                        try:
+                            buf = ctypes.create_unicode_buffer(32768)
+                            size = ctypes.c_uint32(len(buf))
+                            if kernel32.QueryFullProcessImageNameW(h_proc, 0, buf, ctypes.byref(size)):
+                                image_path = buf.value or ""
+                        finally:
+                            kernel32.CloseHandle(h_proc)
+                procs.append({"pid": pid, "ppid": ppid, "name": name, "path": image_path})
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+    except Exception:
+        return []
+    return procs
+
+
+def is_antigravity_updater_running():
+    """True when the official Antigravity installer/updater is actively rewriting app.asar."""
+    if os.name != "nt":
+        return False
+    try:
+        installer_names = {
+            "antigravity-x64.exe",
+            "antigravity-arm64.exe",
+            "antigravity-ia32.exe",
+            "uninstall antigravity.exe",
+        }
+        for proc in _list_windows_processes():
+            name = (proc.get("name") or "").lower()
+            image_path = (proc.get("path") or "").lower()
+            if name in installer_names:
+                return True
+            if "\\antigravity-updater\\" in image_path:
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def is_antigravity_running():
+    """True when any Antigravity.exe process is currently alive."""
+    if os.name != "nt":
+        return False
+    try:
+        return any((p.get("name") or "").lower() == "antigravity.exe" for p in _list_windows_processes())
+    except Exception:
+        return False
+
+
+def _collect_descendant_pids(procs, root_pids, exclude_pids):
+    """BFS over the process tree returning descendants of root_pids, never including exclude_pids."""
+    children = {}
+    for proc in procs or []:
+        try:
+            children.setdefault(int(proc.get("ppid", 0)), []).append(int(proc.get("pid", 0)))
+        except Exception:
+            continue
+    excluded = set(int(p) for p in (exclude_pids or set()))
+    seen = set(int(p) for p in (root_pids or set()))
+    result = []
+    queue = list(seen)
+    while queue:
+        parent = queue.pop(0)
+        for child in children.get(parent, []):
+            if child in seen or child in excluded:
+                continue
+            seen.add(child)
+            result.append(child)
+            queue.append(child)
+    return result
+
+
+def stop_antigravity(timeout_sec=6.0):
+    """Stop Antigravity.exe and its language-server sidecars without ever killing Control Center."""
+    if os.name != "nt":
+        return True
+    flags = 0x08000000  # CREATE_NO_WINDOW
+
+    def _run_taskkill(args):
         try:
             subprocess.run(
-                ["taskkill", "/F", "/IM", img],
+                ["taskkill"] + list(args),
                 capture_output=True,
                 creationflags=flags,
-                timeout=5,
+                timeout=8,
             )
         except Exception:
             pass
 
-    # 2. Wait for Antigravity.exe to fully exit so Electron releases SingletonLock
-    deadline = time.time() + 3.0
-    while time.time() < deadline:
+    try:
+        procs = _list_windows_processes()
+    except Exception:
+        procs = []
+
+    protected = {os.getpid()}
+    for proc in procs:
+        if (proc.get("name") or "").lower() == "antigravitycontrolcenter.exe":
+            protected.add(int(proc.get("pid", 0)))
+
+    ls_names = ("language_server.exe", "language_server_windows_x64.exe")
+    ls_pids = set(int(p.get("pid", 0)) for p in procs if (p.get("name") or "").lower() in ls_names)
+    ls_descendants = _collect_descendant_pids(procs, ls_pids, protected)
+
+    # 1. Antigravity.exe FIRST (no tree flag) so it cannot respawn language_server.exe.
+    _run_taskkill(["/F", "/IM", "Antigravity.exe"])
+    # 2. Language servers next (no tree flag).
+    for img in ("language_server_windows_x64.exe", "language_server.exe"):
+        _run_taskkill(["/F", "/IM", img])
+    # 3. Remaining language-server descendants (MCP node.exe / cmd.exe sidecars), batched by PID.
+    remaining = [pid for pid in ls_descendants if pid not in protected]
+    if remaining:
+        args = ["/F"]
+        for pid in remaining:
+            args.extend(["/PID", str(pid)])
+        _run_taskkill(args)
+
+    target_names = {"antigravity.exe", "language_server.exe", "language_server_windows_x64.exe"}
+    deadline = time.time() + max(0.0, float(timeout_sec))
+    alive = []
+    while True:
         try:
-            chk = subprocess.run(
-                ["tasklist", "/FI", "IMAGENAME eq Antigravity.exe", "/NH"],
-                capture_output=True,
-                text=True,
-                creationflags=flags,
-                timeout=3,
-            )
-            if "Antigravity.exe" not in (chk.stdout or ""):
-                break
+            alive = [p for p in _list_windows_processes() if (p.get("name") or "").lower() in target_names]
         except Exception:
+            alive = []
+        if not alive or time.time() >= deadline:
             break
         time.sleep(0.25)
 
-    # Brief settle for OS socket & file cleanup
-    time.sleep(0.35)
+    all_exited = not alive
+    # Brief settle for OS file-handle & socket release before relaunch.
+    time.sleep(0.4)
+    return all_exited
 
-    # 3. Clean Electron session lock files
+
+def launch_antigravity(exe_path=None):
+    """Launch Antigravity with a clean environment so Control Center's runtime never leaks in."""
+    exe_path = exe_path or find_antigravity_exe()
+    if not exe_path or not os.path.exists(exe_path):
+        return False
+    clean_env = build_clean_launch_env()
+    launch_flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == "nt" else 0
+    try:
+        subprocess.Popen(
+            [exe_path],
+            cwd=os.path.dirname(exe_path),
+            env=clean_env,
+            creationflags=launch_flags,
+            close_fds=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def restart_antigravity(before_relaunch=None):
+    """
+    Restart Antigravity IDE safely:
+      1. Abort if the official Antigravity updater is running.
+      2. Abort before killing anything if the executable cannot be found.
+      3. Stop Antigravity.exe + language servers (never a tree-kill, so Control Center survives).
+      4. Optionally apply a staged patch callback ONLY once Antigravity has fully exited.
+      5. Relaunch with a clean environment.
+
+    IMPORTANT: Never use taskkill's tree-kill flag on Antigravity.exe. When Control Center is
+    launched from Antigravity's top bar or drag daemon, Control Center is inside Antigravity.exe's
+    Windows process tree, so a tree-kill would kill Control Center itself mid-switch.
+    """
+    if is_antigravity_updater_running():
+        return False
+
+    exe_path = find_antigravity_exe()
+    if not exe_path:
+        return False
+
+    stopped = stop_antigravity(timeout_sec=6.0)
     clear_session_cache()
 
-    # 4. Spawn fresh instance detached
-    if exe_path and os.path.exists(exe_path):
-        launch_flags = (subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP) if os.name == 'nt' else 0
-        subprocess.Popen([exe_path], creationflags=launch_flags, close_fds=True)
-        return True
-    return False
+    if before_relaunch is not None and stopped:
+        # Only swap app.asar after Antigravity.exe has fully exited; failures must not block relaunch.
+        try:
+            before_relaunch()
+        except Exception:
+            pass
+
+    return launch_antigravity(exe_path)
 
 def reload_language_server():
     """

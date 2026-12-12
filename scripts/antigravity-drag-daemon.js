@@ -790,10 +790,19 @@ async function ensureControlCenterDaemon() {
 let lastAsarMtime = 0;
 let isPatchingAsar = false;
 
-function ensureAsarPatched() {
+async function isControlCenterDaemonRunning() {
+  try {
+    const res = await fetch('http://127.0.0.1:28795/api/ping', { signal: AbortSignal.timeout(1200) });
+    return Boolean(res && res.ok);
+  } catch (_) {
+    return false;
+  }
+}
+
+async function ensureAsarPatched() {
   if (isPatchingAsar) return;
   try {
-    const asarPath = path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity', 'resources', 'app.asar');
+    const asarPath = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Antigravity', 'resources', 'app.asar');
     if (!fs.existsSync(asarPath)) return;
 
     const mtime = fs.statSync(asarPath).mtimeMs;
@@ -811,18 +820,25 @@ function ensureAsarPatched() {
                       buf.includes(Buffer.from('.updating.lock')) &&
                       !buf.includes(Buffer.from("'http://127.0.0.1:28795/'"));
     if (!hasMarker) {
+      // AntigravityAsarWatchdog owns update patching whenever Control Center is running.
+      if (await isControlCenterDaemonRunning()) {
+        console.log('[DragDaemon] Control Center daemon owns asar patching; skipping standalone patch.');
+        return;
+      }
+
       isPatchingAsar = true;
-      console.log('[DragDaemon] Stock app.asar detected after update. Auto-restoring top-bar quota extension...');
+      console.log('[DragDaemon] Stock app.asar detected after update. Staging top-bar quota extension safely...');
       const { exec } = require('child_process');
-      exec(`node "${patcherScript}"`, { cwd: __dirname }, (err, stdout, stderr) => {
+      // NEVER live-overwrite app.asar: --stage only writes into Control Center's staging dir.
+      exec(`node "${patcherScript}" --stage`, { cwd: __dirname }, (err, stdout, stderr) => {
         isPatchingAsar = false;
         if (!err) {
           try {
             lastAsarMtime = fs.statSync(asarPath).mtimeMs;
           } catch (_) {}
-          console.log('[DragDaemon] Top-bar indicator auto-restored successfully.');
+          console.log('[DragDaemon] Top-bar indicator staged successfully.');
         } else {
-          console.error('[DragDaemon] Auto-restore error:', stderr || err.message);
+          console.error('[DragDaemon] Auto-stage error:', stderr || err.message);
         }
       });
     }
@@ -832,7 +848,7 @@ function ensureAsarPatched() {
 }
 
 async function poll() {
-  ensureAsarPatched();
+  await ensureAsarPatched();
   ensureControlCenterDaemon();
   const port = await getDevToolsPort();
   if (port) {

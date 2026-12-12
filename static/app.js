@@ -3236,6 +3236,7 @@ async function loadAnalytics() {
       const state = currentState || {};
       const restartNeeded = Boolean(state.antigravity_restart_needed);
       const reason = state.antigravity_patch_reason || '';
+      const staged = Boolean(state.antigravity_patch_staged);
       const autoEnabled = state.auto_restart_antigravity_on_patch !== false;
 
       const banner = document.getElementById('ag-restart-banner');
@@ -3246,11 +3247,17 @@ async function loadAnalytics() {
       const sub = document.getElementById('ag-restart-banner-sub');
       if (sub) {
         if (reason === 'ai_busy') {
-          sub.innerText = 'Skipped auto-restart because an AI agent was generating. Click to restart Antigravity once ready.';
+          sub.innerText = staged
+            ? 'Skipped auto-restart because an AI agent was generating. The patch is staged safely and will be applied the next time Antigravity restarts.'
+            : 'Skipped auto-restart because an AI agent was generating. Click to restart Antigravity once ready.';
         } else if (reason === 'session_active') {
-          sub.innerText = 'Skipped auto-restart because Antigravity was already open. Click to restart Antigravity and load the top-bar indicator.';
+          sub.innerText = staged
+            ? 'Skipped auto-restart because Antigravity was already open. The patch is staged safely and will be applied the next time Antigravity restarts.'
+            : 'Skipped auto-restart because Antigravity was already open. Click to restart Antigravity and load the top-bar indicator.';
         } else {
-          sub.innerText = 'app.asar was re-patched on disk. Restart Antigravity once to reconnect the top-bar indicator.';
+          sub.innerText = staged
+            ? 'Top-bar patch is staged safely. Restart Antigravity once to apply and reconnect it.'
+            : 'app.asar was re-patched on disk. Restart Antigravity once to reconnect the top-bar indicator.';
         }
       }
 

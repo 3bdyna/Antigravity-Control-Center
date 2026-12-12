@@ -70,6 +70,7 @@ from switcher import (
     clear_session_cache,
     ensure_dirs,
     restart_antigravity,
+    is_antigravity_updater_running,
     LOG_FILE,
     ACCOUNTS_DIR,
     SWITCHER_DIR,
@@ -188,7 +189,10 @@ _PATCH_STATE = {
     "patched_at": 0.0,
     "auto_restarted": False,
     "reason": "",
+    "staged_pending": False,
 }
+
+_ASAR_WATCHDOG = None
 
 _AUTO_RESTART_MAX_UPTIME_SEC = 120.0
 
@@ -255,7 +259,7 @@ def get_patch_state():
         return dict(_PATCH_STATE)
 
 
-def set_patch_state(restart_needed=None, patched_at=None, auto_restarted=None, reason=None):
+def set_patch_state(restart_needed=None, patched_at=None, auto_restarted=None, reason=None, staged_pending=None):
     with _PATCH_STATE_LOCK:
         if restart_needed is not None:
             _PATCH_STATE["restart_needed"] = bool(restart_needed)
@@ -265,6 +269,8 @@ def set_patch_state(restart_needed=None, patched_at=None, auto_restarted=None, r
             _PATCH_STATE["auto_restarted"] = bool(auto_restarted)
         if reason is not None:
             _PATCH_STATE["reason"] = str(reason)
+        if staged_pending is not None:
+            _PATCH_STATE["staged_pending"] = bool(staged_pending)
         return dict(_PATCH_STATE)
 
 
@@ -583,20 +589,29 @@ class AntigravityAsarWatchdog(threading.Thread):
     """
     Dedicated thread that continuously watches Antigravity's app.asar.
     Whenever an official Antigravity auto-update replaces app.asar:
-    - If Antigravity is OPEN: instantly injects the top-bar quota pill live via CDP
-      with ZERO file touching, zero restarts, and zero agent crashes.
-    - If Antigravity is CLOSED: safely repacks app.asar on disk so future launches have it.
+    - Waits for the official installer to exit and for app.asar writes to settle.
+    - If Antigravity is OPEN: stages and verifies the patched app.asar out-of-band
+      (strictly read-only on live app.asar), then either stops Antigravity -> swaps
+      atomically -> relaunches cleanly (when auto-restart is enabled & idle), or
+      waits for the 1-click Restart button / next Antigravity close.
+    - If Antigravity is CLOSED: stages and atomically swaps app.asar on disk.
     """
-    def __init__(self, check_interval_sec=3.0):
+    def __init__(self, check_interval_sec=3.0, settle_delay_sec=5.0):
         super().__init__(daemon=True, name="AntigravityAsarWatchdog")
         self.check_interval_sec = check_interval_sec
-        self.asar_path = os.path.expandvars(r"%LOCALAPPDATA%\Programs\antigravity\resources\app.asar")
+        self.asar_path = os.path.expandvars(r"%LOCALAPPDATA%\Programs\Antigravity\resources\app.asar")
         self.patch_script = os.path.expandvars(r"%LOCALAPPDATA%\Programs\AntigravityControlCenter\auto_patch_antigravity.js")
         self.running = True
         self.last_asar_mtime = None
         self.last_live_patch_attempt = 0.0
         self._missing_script_logged = False
         self._missing_node_logged = False
+        self.settle_delay_sec = settle_delay_sec
+        self._updater_deferred_logged = False
+        self._pending_asar_sig = None
+        self._pending_asar_first_seen = 0.0
+        self._staged_pending = False
+        self._staged_source_sig = None
 
     def _resolve_patch_script(self):
         """Return the first existing auto_patch_antigravity.js path or None."""
@@ -643,11 +658,61 @@ class AntigravityAsarWatchdog(threading.Thread):
     def _get_antigravity_uptime_sec(self):
         return _get_antigravity_uptime_sec()
 
+    def _is_antigravity_updater_running(self):
+        try:
+            return bool(is_antigravity_updater_running())
+        except Exception:
+            return False
+
+    def _run_patch_script(self, extra_args=None, timeout=60):
+        """Run auto_patch_antigravity.js with the resolved Node.js + script paths."""
+        node_exe = self._resolve_node_exe()
+        script_path = self._resolve_patch_script()
+        if node_exe is None or script_path is None:
+            return None
+        cmd = [node_exe, script_path]
+        if extra_args:
+            cmd.extend(extra_args)
+        creationflags = 0x08000000 if os.name == 'nt' else 0
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=creationflags)
+
+    def apply_staged_while_stopped(self):
+        """Apply a staged app.asar patch, but only while Antigravity is fully stopped."""
+        try:
+            if self._get_antigravity_uptime_sec() is not None:
+                return False
+            res = self._run_patch_script(["--apply-staged"], timeout=60)
+            if res is None:
+                return False
+            out = res.stdout or ""
+            if res.returncode == 0 and (
+                "Successfully patched Antigravity app.asar!" in out
+                or "Already patched. Nothing to do." in out
+            ):
+                try:
+                    if os.path.exists(self.asar_path):
+                        self.last_asar_mtime = os.path.getmtime(self.asar_path)
+                except Exception:
+                    pass
+                self._staged_pending = False
+                self._staged_source_sig = None
+                log_msg("[AsarWatchdog] Applied staged app.asar patch cleanly while Antigravity was stopped.")
+                return True
+            err = (res.stderr or res.stdout or "").strip()
+            log_msg(f"[AsarWatchdog] Failed to apply staged app.asar patch ({res.returncode}): {err}")
+            return False
+        except Exception as e:
+            log_msg(f"[AsarWatchdog] Staged patch apply error: {e}")
+            return False
+
     def _clear_restart_banner_if_restarted(self):
         state = get_patch_state()
         if not state.get("restart_needed"):
             return
         uptime = self._get_antigravity_uptime_sec()
+        if self._staged_pending and uptime is not None:
+            # The staged patch has not been applied to app.asar yet; keep the banner up.
+            return
         patched_at = state.get("patched_at", 0.0)
         if uptime is None or (time.time() - uptime) > (patched_at + 1.0):
             set_patch_state(restart_needed=False, reason="")
@@ -680,69 +745,201 @@ class AntigravityAsarWatchdog(threading.Thread):
                 self._missing_node_logged = True
             return
         self._missing_node_logged = False
+
         try:
+            # Official Antigravity updater guard: never patch while the installer rewrites app.asar.
+            if self._is_antigravity_updater_running():
+                if not self._updater_deferred_logged:
+                    log_msg("[AsarWatchdog] Official Antigravity installer is running; deferring patch until install completes.")
+                    self._updater_deferred_logged = True
+                self._pending_asar_sig = None
+                return
+            self._updater_deferred_logged = False
+
+            # Apply a pending staged patch automatically as soon as Antigravity closes.
+            if self._staged_pending and self._get_antigravity_uptime_sec() is None:
+                if self.apply_staged_while_stopped():
+                    set_patch_state(
+                        restart_needed=False,
+                        patched_at=time.time(),
+                        auto_restarted=False,
+                        reason="",
+                        staged_pending=False,
+                    )
+                    LocalApiHandler.cached_status = None
+                    broadcast_status_event()
+                    return
+                # Stale staged build (e.g. a newer Antigravity update replaced app.asar): re-stage below.
+                self._staged_pending = False
+                self._staged_source_sig = None
+
             self._clear_restart_banner_if_restarted()
-            mtime = os.path.getmtime(self.asar_path)
+
+            stat = os.stat(self.asar_path)
+            mtime = stat.st_mtime
+            sig = (mtime, stat.st_size)
             if self.last_asar_mtime is not None and mtime == self.last_asar_mtime:
                 return
+
             now = time.time()
+            is_initial = self.last_asar_mtime is None
+
+            # Post-update file-stability debounce: wait for installers to finish writing.
+            if (not is_initial) and self.settle_delay_sec > 0:
+                if self._pending_asar_sig != sig:
+                    self._pending_asar_sig = sig
+                    self._pending_asar_first_seen = now
+                    if (now - mtime) < self.settle_delay_sec:
+                        return
+                elif (now - mtime) < self.settle_delay_sec and (now - self._pending_asar_first_seen) < self.settle_delay_sec:
+                    return
+
+            # Respect the existing retry cooldown after a failed patch attempt.
             if self.last_live_patch_attempt > 0 and (now - self.last_live_patch_attempt) < 15.0:
                 return
             self.last_live_patch_attempt = now
 
-            is_initial = self.last_asar_mtime is None
             if not is_initial:
                 log_msg("[AsarWatchdog] Antigravity update detected (app.asar mtime changed)! Applying quota extension...")
 
-            cmd = [node_exe, script_path]
-            creationflags = 0x08000000 if os.name == 'nt' else 0
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, creationflags=creationflags)
-            if res.returncode == 0:
-                out = res.stdout.strip()
-                prefix = "[AsarWatchdog] Initial asar check:" if is_initial else "[AsarWatchdog] Quota extension applied cleanly:"
+            prefix = "[AsarWatchdog] Initial asar check:" if is_initial else "[AsarWatchdog] Quota extension applied cleanly:"
+            uptime_before = self._get_antigravity_uptime_sec()
+            staged_mode = False
+
+            if uptime_before is None:
+                # Antigravity is closed: default mode stages + atomically applies while stopped.
+                res = self._run_patch_script(timeout=60)
+                if res is None:
+                    return
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or "").strip()
+                    log_msg(f"[AsarWatchdog] Patch script error ({res.returncode}): {err}")
+                    return
+                out = (res.stdout or "").strip()
                 log_msg(f"{prefix} {out}")
                 self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
-                if "Successfully patched Antigravity app.asar!" in out and "Successfully ensured draggable titlebar" not in out:
-                    patched_at = time.time()
-                    uptime = self._get_antigravity_uptime_sec()
-                    if uptime is None:
-                        # Antigravity isn't running — next launch will pick up the patched asar automatically.
-                        set_patch_state(restart_needed=False, patched_at=patched_at, auto_restarted=False, reason="")
-                    else:
-                        auto_enabled = bool(get_setting("auto_restart_antigravity_on_patch", True))
-                        recently_started = uptime <= _AUTO_RESTART_MAX_UPTIME_SEC
-                        ai_busy = False
-                        try:
-                            ai_busy = bool(is_ai_generating())
-                        except Exception:
-                            ai_busy = False
-
-                        if auto_enabled and (not is_initial) and recently_started and (not ai_busy):
-                            log_msg(f"[AsarWatchdog] Auto-restarting Antigravity (uptime {uptime:.0f}s) to reconnect top-bar indicator...")
-                            if restart_antigravity():
-                                set_patch_state(restart_needed=False, patched_at=patched_at, auto_restarted=True, reason="")
-                                LocalApiHandler.cached_status = None
-                                broadcast_status_event()
-                                self._notify_restart_needed(
-                                    title="Antigravity Reconnected",
-                                    body="Top-bar indicator was re-patched and Antigravity was relaunched automatically.",
-                                )
-                                return
-                            log_msg("[AsarWatchdog] Auto-restart failed; showing manual restart banner.")
-
-                        if ai_busy:
-                            reason = "ai_busy"
-                        elif auto_enabled and (not is_initial) and (not recently_started):
-                            reason = "session_active"
-                        else:
-                            reason = "manual"
-                        set_patch_state(restart_needed=True, patched_at=patched_at, auto_restarted=False, reason=reason)
-                        LocalApiHandler.cached_status = None
-                        broadcast_status_event()
-                        self._notify_restart_needed()
+                self._pending_asar_sig = None
+                if "Successfully patched Antigravity app.asar!" in out:
+                    set_patch_state(
+                        restart_needed=False,
+                        patched_at=time.time(),
+                        auto_restarted=False,
+                        reason="",
+                        staged_pending=False,
+                    )
+                    return
+                if "staged patch safely" in out:
+                    # Antigravity opened while the script ran; treat it as a safe staged patch.
+                    staged_mode = True
+                else:
+                    return
             else:
-                err = (res.stderr or res.stdout or "").strip()
-                log_msg(f"[AsarWatchdog] Patch script error ({res.returncode}): {err}")
+                # Antigravity is running: stage only (100% read-only on the live app.asar).
+                res = self._run_patch_script(["--stage"], timeout=60)
+                if res is None:
+                    return
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or "").strip()
+                    log_msg(f"[AsarWatchdog] Patch script error ({res.returncode}): {err}")
+                    return
+                out = (res.stdout or "").strip()
+                log_msg(f"{prefix} {out}")
+                self._pending_asar_sig = None
+                if "Already patched. Nothing to do." in out:
+                    self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
+                    self._staged_pending = False
+                    return
+                if (
+                    "Successfully staged patched Antigravity app.asar!" in out
+                    or "Staged patch already ready." in out
+                    or "Successfully patched Antigravity app.asar!" in out
+                ):
+                    staged_mode = ("Successfully staged" in out) or ("Staged patch already ready" in out)
+                else:
+                    return
+
+            patched_at = time.time()
+            uptime = self._get_antigravity_uptime_sec()
+            if uptime is None:
+                # Antigravity closed while staging: apply the staged patch immediately.
+                if staged_mode:
+                    self.apply_staged_while_stopped()
+                self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
+                set_patch_state(
+                    restart_needed=False,
+                    patched_at=patched_at,
+                    auto_restarted=False,
+                    reason="",
+                    staged_pending=False,
+                )
+                return
+
+            auto_enabled = bool(get_setting("auto_restart_antigravity_on_patch", True))
+            recently_started = uptime <= _AUTO_RESTART_MAX_UPTIME_SEC
+            ai_busy = False
+            try:
+                ai_busy = bool(is_ai_generating())
+            except Exception:
+                ai_busy = False
+
+            if (
+                auto_enabled
+                and (not is_initial)
+                and recently_started
+                and (not ai_busy)
+                and (not self._is_antigravity_updater_running())
+            ):
+                log_msg(f"[AsarWatchdog] Auto-restarting Antigravity (uptime {uptime:.0f}s) to apply staged patch and reconnect top-bar indicator...")
+                apply_ok = [not staged_mode]
+
+                def _swap():
+                    apply_ok[0] = bool(self.apply_staged_while_stopped())
+
+                restarted = restart_antigravity(before_relaunch=_swap if staged_mode else None)
+                if restarted and apply_ok[0]:
+                    self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
+                    self._staged_pending = False
+                    set_patch_state(
+                        restart_needed=False,
+                        patched_at=patched_at,
+                        auto_restarted=True,
+                        reason="",
+                        staged_pending=False,
+                    )
+                    LocalApiHandler.cached_status = None
+                    broadcast_status_event()
+                    self._notify_restart_needed(
+                        title="Antigravity Reconnected",
+                        body="Top-bar indicator patch was applied cleanly and Antigravity was relaunched.",
+                    )
+                    return
+                log_msg("[AsarWatchdog] Auto-restart or staged swap did not complete; showing manual restart banner.")
+
+            # Manual restart needed: never loop re-staging the same app.asar.
+            self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
+            self._staged_pending = staged_mode
+            self._staged_source_sig = sig if staged_mode else None
+
+            if ai_busy:
+                reason = "ai_busy"
+            elif auto_enabled and (not is_initial) and (not recently_started):
+                reason = "session_active"
+            else:
+                reason = "manual"
+
+            set_patch_state(
+                restart_needed=True,
+                patched_at=patched_at,
+                auto_restarted=False,
+                reason=reason,
+                staged_pending=staged_mode,
+            )
+            LocalApiHandler.cached_status = None
+            broadcast_status_event()
+            self._notify_restart_needed(
+                title="Antigravity Updated",
+                body="Top-bar usage indicator patch is staged safely. Restart Antigravity once to apply it.",
+            )
         except Exception as e:
             log_msg(f"[AsarWatchdog] Verification error: {e}")
 
@@ -1535,18 +1732,35 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/antigravity/restart":
             log_msg("Manual Antigravity IDE restart requested from Control Center.")
+            if is_antigravity_updater_running():
+                self.send_json(
+                    {
+                        "ok": False,
+                        "error": "Official Antigravity update installer is currently running. Please wait a few seconds and try again.",
+                    },
+                    status_code=409,
+                )
+                return
             ok = False
             try:
-                ok = bool(restart_antigravity())
+                before_relaunch = None
+                if _ASAR_WATCHDOG is not None and getattr(_ASAR_WATCHDOG, "_staged_pending", False):
+                    before_relaunch = _ASAR_WATCHDOG.apply_staged_while_stopped
+                ok = bool(restart_antigravity(before_relaunch=before_relaunch))
             except Exception as e:
                 log_msg(f"Failed to restart Antigravity IDE: {e}")
                 self.send_json({"ok": False, "error": str(e)}, status_code=500)
                 return
             if ok:
-                set_patch_state(restart_needed=False, reason="")
+                still_staged = bool(_ASAR_WATCHDOG is not None and getattr(_ASAR_WATCHDOG, "_staged_pending", False))
+                if still_staged:
+                    log_msg("Antigravity restarted, but staged app.asar patch was not applied yet; keeping restart banner.")
+                    set_patch_state(restart_needed=True, reason="manual", staged_pending=True)
+                else:
+                    set_patch_state(restart_needed=False, reason="", staged_pending=False)
                 LocalApiHandler.cached_status = None
                 broadcast_status_event()
-                self.send_json({"ok": True})
+                self.send_json({"ok": True, "staged_pending": still_staged})
             else:
                 self.send_json({"ok": False, "error": "Antigravity executable not found."}, status_code=404)
             return
@@ -1820,6 +2034,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             "tokens_per_sec": burn_rate_sec,
             "antigravity_restart_needed": patch_state.get("restart_needed", False),
             "antigravity_patch_reason": patch_state.get("reason", ""),
+            "antigravity_patch_staged": patch_state.get("staged_pending", False),
             "auto_restart_antigravity_on_patch": get_setting("auto_restart_antigravity_on_patch", True),
             "enable_opencode_tracking": get_setting("enable_opencode_tracking", True),
             "opencode": _opencode_status(enabled=get_setting("enable_opencode_tracking", True)),
@@ -2162,6 +2377,7 @@ def run_daemon():
 
 
 def _run_daemon_inner():
+    global _ASAR_WATCHDOG
     if not acquire_daemon_mutex():
         return
     ensure_dirs()
@@ -2182,6 +2398,7 @@ def _run_daemon_inner():
 
     # Start background workers
     def init_background_workers():
+        global _ASAR_WATCHDOG
         try:
             save_active_credential()
             init_db()
@@ -2209,6 +2426,7 @@ def _run_daemon_inner():
         token_watcher.start()
 
         asar_watchdog = AntigravityAsarWatchdog(check_interval_sec=3.0)
+        _ASAR_WATCHDOG = asar_watchdog
         asar_watchdog.start()
 
         def _prewarm_analytics_caches():
