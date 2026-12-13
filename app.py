@@ -1799,6 +1799,36 @@ def _is_hud_target_large_enough(win_rect):
     return (wr - wl) >= _MIN_HUD_TARGET_WIDTH and (wb - wt) >= _MIN_HUD_TARGET_HEIGHT
 
 
+def _extract_quota_pct(quota, group_key, bucket_key="5h"):
+    """Extract rounded integer remaining percentage for a quota group/bucket, or None."""
+    try:
+        group = (quota or {}).get(group_key) or {}
+        bucket = group.get(bucket_key) or {}
+        remaining = bucket.get("remaining")
+        if remaining is None:
+            return None
+        return int(round(float(remaining)))
+    except Exception:
+        return None
+
+
+def _format_weekly_cap(quota):
+    """Return (label_text, min_pct_or_None, tooltip_text) for the weekly cap summary."""
+    gw = _extract_quota_pct(quota, "gemini", "weekly")
+    cw = _extract_quota_pct(quota, "claude", "weekly")
+    g_delta = ((quota or {}).get("gemini") or {}).get("weekly", {}).get("resetDelta") or "--"
+    c_delta = ((quota or {}).get("claude") or {}).get("weekly", {}).get("resetDelta") or "--"
+    g_str = ("%d%%" % gw) if gw is not None else "--%"
+    c_str = ("%d%%" % cw) if cw is not None else "--%"
+    tip = "Weekly cap — Gemini: %s (%s) | Claude: %s (%s)" % (g_str, g_delta, c_str, c_delta)
+    if gw is None and cw is None:
+        return ("Wk --%", None, tip)
+    if gw is not None and cw is not None:
+        return (("Wk %d%%" % gw) if gw == cw else ("Wk %d%%/%d%%" % (gw, cw)), min(gw, cw), tip)
+    val = gw if gw is not None else cw
+    return ("Wk %d%%" % val, val, tip)
+
+
 def _is_rect_occluded(pill_rect, occluders):
     """Return True if any higher-Z window rectangle overlaps pill_rect."""
     pl, pt, pr, pb = pill_rect
@@ -2178,7 +2208,7 @@ def _run_daemon_inner():
     QLabel#hudAccount { color: #f4f4f5; font-size: 10.5px; font-weight: 600; }
     QLabel#hudMetric { color: #a1a1aa; font-size: 10px; font-weight: 600; }
     QLabel#hudSafe { color: #71717a; font-size: 9.5px; }
-    QLabel#hudBurn { color: #38bdf8; font-size: 10px; }
+    QLabel#hudWeekly { color: #a1a1aa; font-size: 9.5px; font-weight: 600; }
     QPushButton#hudControl {
         color: #e4e4e7;
         background-color: #1f2127;
@@ -2262,14 +2292,14 @@ def _run_daemon_inner():
             self.safe_lbl = QLabel("Local Safe Mode")
             self.safe_lbl.setObjectName("hudSafe")
             self.safe_lbl.setVisible(False)
-            self.burn_lbl = QLabel("0.0 tok/s")
-            self.burn_lbl.setObjectName("hudBurn")
+            self.weekly_lbl = QLabel("Wk --%")
+            self.weekly_lbl.setObjectName("hudWeekly")
 
             bot_row.addWidget(self.gemini_lbl)
             bot_row.addWidget(self.claude_lbl)
             bot_row.addWidget(self.safe_lbl)
             bot_row.addStretch(1)
-            bot_row.addWidget(self.burn_lbl)
+            bot_row.addWidget(self.weekly_lbl)
 
             outer.addLayout(top_row)
             outer.addLayout(bot_row)
@@ -2490,16 +2520,8 @@ def _run_daemon_inner():
             return name
 
         @staticmethod
-        def _pct(quota, group_key):
-            try:
-                group = (quota or {}).get(group_key) or {}
-                bucket = group.get("5h") or group.get("weekly") or {}
-                remaining = bucket.get("remaining")
-                if remaining is None:
-                    return None
-                return int(round(float(remaining)))
-            except Exception:
-                return None
+        def _pct(quota, group_key, bucket_key="5h"):
+            return _extract_quota_pct(quota, group_key, bucket_key=bucket_key)
 
         @staticmethod
         def _pct_color(pct):
@@ -2528,14 +2550,6 @@ def _run_daemon_inner():
                     quotas = get_cached_quotas(accounts, include_meta=True) or {}
                 except Exception:
                     quotas = {}
-            try:
-                if "tokens_per_sec" in status and status.get("tokens_per_sec") is not None:
-                    burn = float(status.get("tokens_per_sec") or 0.0)
-                else:
-                    tok_sum = get_token_summary(time_range="today", account=active)
-                    burn = float((tok_sum or {}).get("burn_rate", {}).get("tokens_per_sec", 0.0) or 0.0)
-            except Exception:
-                burn = 0.0
 
             if mode == "off":
                 self.dot.setStyleSheet("color: #71717a;")
@@ -2547,19 +2561,24 @@ def _run_daemon_inner():
                 self.account_lbl.setToolTip(active or "")
 
             quota = quotas.get(active) if isinstance(quotas, dict) and active else None
-            gem_val = self._pct(quota, "gemini")
-            cla_val = self._pct(quota, "claude")
+            gem_val = self._pct(quota, "gemini", "5h")
+            cla_val = self._pct(quota, "claude", "5h")
             gem = ("%d%%" % gem_val) if gem_val is not None else "--%"
             cla = ("%d%%" % cla_val) if cla_val is not None else "--%"
-            self.gemini_lbl.setVisible(mode != "off")
-            self.claude_lbl.setVisible(mode != "off")
-            self.safe_lbl.setVisible(mode == "off")
+            wk_text, wk_val, wk_tip = _format_weekly_cap(quota)
+
+            show_quota = (mode != "off")
+            self.gemini_lbl.setVisible(show_quota)
+            self.claude_lbl.setVisible(show_quota)
+            self.weekly_lbl.setVisible(show_quota)
+            self.safe_lbl.setVisible(not show_quota)
             self.gemini_lbl.setText("G %s" % gem)
             self.claude_lbl.setText("C %s" % cla)
             self.gemini_lbl.setStyleSheet("color: %s;" % self._pct_color(gem_val))
             self.claude_lbl.setStyleSheet("color: %s;" % self._pct_color(cla_val))
-            self.burn_lbl.setText("%.1f tok/s" % burn)
-            self.burn_lbl.setToolTip("Local burn: %.1f tok/s" % burn)
+            self.weekly_lbl.setText(wk_text)
+            self.weekly_lbl.setStyleSheet("color: %s;" % self._pct_color(wk_val))
+            self.weekly_lbl.setToolTip(wk_tip)
             self.adjustSize()
 
             self.apply_visibility()
@@ -2569,13 +2588,13 @@ def _run_daemon_inner():
                 "Active: %s\n"
                 "Gemini: %s\n"
                 "Claude: %s\n"
-                "Local burn: %.1f tok/s\n"
+                "%s\n"
                 "Quota mode: %s"
             ) % (
                 ("Local Mode" if mode == "off" else (active or "None")),
                 (gem or "--"),
                 (cla or "--"),
-                burn,
+                wk_text,
                 mode,
             )
 

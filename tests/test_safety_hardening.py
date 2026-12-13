@@ -438,6 +438,24 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
         self.assertFalse(app._is_hud_target_large_enough((0, 0, 1200, 350)))
         self.assertFalse(app._is_hud_target_large_enough(None))
 
+        # Weekly cap formatter checks
+        q_both = {
+            "gemini": {"5h": {"remaining": 74}, "weekly": {"remaining": 83, "resetDelta": "6d 11h"}},
+            "claude": {"5h": {"remaining": 100}, "weekly": {"remaining": 100, "resetDelta": "--"}},
+        }
+        wk_text, wk_val, wk_tip = app._format_weekly_cap(q_both)
+        self.assertEqual(wk_text, "Wk 83%/100%")
+        self.assertEqual(wk_val, 83)
+        self.assertIn("6d 11h", wk_tip)
+
+        wk_eq_text, wk_eq_val, _ = app._format_weekly_cap({
+            "gemini": {"weekly": {"remaining": 90}},
+            "claude": {"weekly": {"remaining": 90}},
+        })
+        self.assertEqual(wk_eq_text, "Wk 90%")
+        self.assertEqual(wk_eq_val, 90)
+        self.assertEqual(app._format_weekly_cap(None)[:2], ("Wk --%", None))
+
         # Occlusion checks: another window on primary monitor must NOT occlude pill on left monitor
         pill_rect = (-1072, 1477, -852, 1497)
         self.assertFalse(app._is_rect_occluded(pill_rect, [(0, 0, 2560, 1400)]))
