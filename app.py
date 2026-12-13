@@ -2287,13 +2287,16 @@ def _run_daemon_inner():
 
             self.gemini_lbl = QLabel("G --%")
             self.gemini_lbl.setObjectName("hudMetric")
+            self.gemini_lbl.setTextFormat(Qt.RichText)
             self.claude_lbl = QLabel("C --%")
             self.claude_lbl.setObjectName("hudMetric")
+            self.claude_lbl.setTextFormat(Qt.RichText)
             self.safe_lbl = QLabel("Local Safe Mode")
             self.safe_lbl.setObjectName("hudSafe")
             self.safe_lbl.setVisible(False)
             self.weekly_lbl = QLabel("Wk --%")
             self.weekly_lbl.setObjectName("hudWeekly")
+            self.weekly_lbl.setTextFormat(Qt.RichText)
 
             bot_row.addWidget(self.gemini_lbl)
             bot_row.addWidget(self.claude_lbl)
@@ -2524,14 +2527,14 @@ def _run_daemon_inner():
             return _extract_quota_pct(quota, group_key, bucket_key=bucket_key)
 
         @staticmethod
-        def _pct_color(pct):
+        def _pct_color(pct, healthy_color="#d4d4d8"):
             if pct is None:
-                return "#a1a1aa"
+                return "#8e929b"
             if pct >= 50:
-                return "#34d399"
+                return healthy_color
             if pct >= 20:
-                return "#fbbf24"
-            return "#f87171"
+                return "#d9a043"
+            return "#e55333"
 
         def refresh(self):
             """Refresh live labels + visibility from local caches only. Returns tooltip text."""
@@ -2556,7 +2559,7 @@ def _run_daemon_inner():
                 self.account_lbl.setText("Local Mode")
                 self.account_lbl.setToolTip("Local-Only Safe Mode: no quota network calls")
             else:
-                self.dot.setStyleSheet("color: #10b981;")
+                self.dot.setStyleSheet("color: #52c47e;")
                 self.account_lbl.setText(self._short_handle(active))
                 self.account_lbl.setToolTip(active or "")
 
@@ -2566,18 +2569,25 @@ def _run_daemon_inner():
             gem = ("%d%%" % gem_val) if gem_val is not None else "--%"
             cla = ("%d%%" % cla_val) if cla_val is not None else "--%"
             wk_text, wk_val, wk_tip = _format_weekly_cap(quota)
+            wk_nums = wk_text[3:] if wk_text.startswith("Wk ") else wk_text
 
             show_quota = (mode != "off")
             self.gemini_lbl.setVisible(show_quota)
             self.claude_lbl.setVisible(show_quota)
             self.weekly_lbl.setVisible(show_quota)
             self.safe_lbl.setVisible(not show_quota)
-            self.gemini_lbl.setText("G %s" % gem)
-            self.claude_lbl.setText("C %s" % cla)
-            self.gemini_lbl.setStyleSheet("color: %s;" % self._pct_color(gem_val))
-            self.claude_lbl.setStyleSheet("color: %s;" % self._pct_color(cla_val))
-            self.weekly_lbl.setText(wk_text)
-            self.weekly_lbl.setStyleSheet("color: %s;" % self._pct_color(wk_val))
+            self.gemini_lbl.setText(
+                "<span style='color:#7c8089;'>G</span> <span style='color:%s;'>%s</span>"
+                % (self._pct_color(gem_val, "#d4d4d8"), gem)
+            )
+            self.claude_lbl.setText(
+                "<span style='color:#7c8089;'>C</span> <span style='color:%s;'>%s</span>"
+                % (self._pct_color(cla_val, "#d4d4d8"), cla)
+            )
+            self.weekly_lbl.setText(
+                "<span style='color:#7c8089;'>Wk</span> <span style='color:%s;'>%s</span>"
+                % (self._pct_color(wk_val, "#b4b8c0"), wk_nums)
+            )
             self.weekly_lbl.setToolTip(wk_tip)
             self.adjustSize()
 
