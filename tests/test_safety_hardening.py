@@ -480,6 +480,22 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
                 self.assertEqual(invalid["hud_anchor"], app._DEFAULT_HUD_ANCHOR)
                 self.assertEqual(invalid["hud_offset_x"], -1)
 
+    def test_first_page_exposes_all_three_safety_modes(self):
+        html = (REPO_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        start = html.index('id="page-accounts"')
+        end = html.index('id="page-analytics"')
+        page1 = html[start:end]
+        for marker in (
+            'id="accounts-safety-bar"',
+            'id="safety-mode-btn-off"',
+            'id="safety-mode-btn-manual_active"',
+            'id="safety-mode-btn-active_auto_5m"',
+            "updateQuotaPollingMode('off')",
+            "updateQuotaPollingMode('manual_active')",
+            "updateQuotaPollingMode('active_auto_5m')",
+        ):
+            self.assertIn(marker, page1, f"Page 1 (#page-accounts) must expose {marker}")
+
 
 if __name__ == "__main__":
     unittest.main()

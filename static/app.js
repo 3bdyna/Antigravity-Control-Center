@@ -811,7 +811,7 @@ let currentState = null;
 
     function _showQuotaRefreshError(d) {
       if (d && d.mode === 'off') {
-        showToast('Local-Only Safe Mode is active — no Google API requests are made. Change Quota Refresh Mode in Settings to refresh quotas.', 'info', 5000);
+        showToast('Local-Only Safe Mode is active — no Google API requests are made. Switch Safety Mode on the Accounts tab to refresh quotas.', 'info', 5000);
         return;
       }
       showToast('Quota refresh failed: ' + ((d && d.error) || 'Unknown error'), 'error', 4500);
@@ -3787,7 +3787,55 @@ async function loadAnalytics() {
       const modeStatus = document.getElementById('quota-mode-status');
       if (modeStatus) {
         modeStatus.innerText = off ? 'Local-Only' : (mode === 'active_auto_5m' ? 'Auto 5m' : 'Manual');
-        modeStatus.style.color = off ? 'var(--amber-text)' : 'var(--sage-text)';
+        modeStatus.style.color = off ? 'var(--sage-text)' : (mode === 'active_auto_5m' ? 'var(--amber-text)' : 'var(--text-primary)');
+      }
+
+      const modePill = document.getElementById('safety-mode-active-pill');
+      if (modePill) {
+        if (off) {
+          modePill.innerText = 'Local-Only · 0 Google API';
+          modePill.style.color = 'var(--sage-text)';
+          modePill.style.borderColor = 'var(--sage-border)';
+          modePill.style.backgroundColor = 'var(--sage-bg)';
+        } else if (mode === 'active_auto_5m') {
+          modePill.innerText = 'Auto Active · Every 5m';
+          modePill.style.color = 'var(--amber-text)';
+          modePill.style.borderColor = 'var(--amber-border)';
+          modePill.style.backgroundColor = 'var(--amber-bg)';
+        } else {
+          modePill.innerText = 'Manual Active · On Demand';
+          modePill.style.color = 'var(--text-primary)';
+          modePill.style.borderColor = 'var(--border-strong)';
+          modePill.style.backgroundColor = 'var(--bg-well)';
+        }
+      }
+
+      const modeSummary = document.getElementById('safety-mode-summary');
+      if (modeSummary) {
+        if (off) {
+          modeSummary.innerText = 'Zero Google API calls and zero Windows Credential Manager reads. Offline analytics & HUD only.';
+        } else if (mode === 'active_auto_5m') {
+          modeSummary.innerText = 'Refreshes only the active account every ~5 minutes while this window is open. Inactive accounts are never polled.';
+        } else {
+          modeSummary.innerText = 'Refreshes the active account only when you click Refresh. Zero background polling.';
+        }
+      }
+
+      const safetyModes = [
+        { id: 'off', activeClass: 'active-safe' },
+        { id: 'manual_active', activeClass: 'active-manual' },
+        { id: 'active_auto_5m', activeClass: 'active-auto' }
+      ];
+      for (let i = 0; i < safetyModes.length; i++) {
+        const cfg = safetyModes[i];
+        const btn = document.getElementById('safety-mode-btn-' + cfg.id);
+        if (!btn) continue;
+        const isActive = (mode === cfg.id);
+        btn.classList.toggle('active', isActive);
+        btn.classList.toggle('active-safe', isActive && cfg.activeClass === 'active-safe');
+        btn.classList.toggle('active-manual', isActive && cfg.activeClass === 'active-manual');
+        btn.classList.toggle('active-auto', isActive && cfg.activeClass === 'active-auto');
+        btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
       }
 
       const refreshBtn = document.getElementById('btn-refresh');
