@@ -182,8 +182,10 @@ _SETTINGS_LOCK = threading.Lock()
 _ALLOWED_QUOTA_MODES = ("off", "manual_active", "active_auto_5m")
 _ALLOWED_HUD_ANCHORS = ("top-left", "top-right", "bottom-left", "bottom-right")
 _DEFAULT_HUD_ANCHOR = "bottom-left"
-_DEFAULT_HUD_MARGIN_X = 8
-_DEFAULT_HUD_MARGIN_Y = 74
+_DEFAULT_HUD_MARGIN_X = 12
+_DEFAULT_HUD_MARGIN_Y = 56
+_MIN_HUD_TARGET_WIDTH = 768
+_MIN_HUD_TARGET_HEIGHT = 400
 _DEFAULT_SETTINGS = {
     "quota_polling_mode": "manual_active",
     "enable_floating_hud": True,
@@ -1789,6 +1791,14 @@ def _get_win32_window_rect(user32, dwmapi, hwnd):
     return None
 
 
+def _is_hud_target_large_enough(win_rect):
+    """Return True when the Antigravity window is large enough to show the left sidebar & Settings."""
+    if not win_rect:
+        return False
+    wl, wt, wr, wb = win_rect
+    return (wr - wl) >= _MIN_HUD_TARGET_WIDTH and (wb - wt) >= _MIN_HUD_TARGET_HEIGHT
+
+
 def _is_rect_occluded(pill_rect, occluders):
     """Return True if any higher-Z window rectangle overlaps pill_rect."""
     pl, pt, pr, pb = pill_rect
@@ -2123,6 +2133,7 @@ def _run_daemon_inner():
         QLabel,
         QPushButton,
         QHBoxLayout,
+        QVBoxLayout,
     )
     from PyQt5.QtCore import QObject, QTimer, Qt, pyqtSignal
     from PyQt5.QtGui import QIcon
@@ -2159,35 +2170,36 @@ def _run_daemon_inner():
 
     HUD_QSS = """
     QWidget#hudPill {
-        background-color: #141517;
-        border: 1px solid #2c2f34;
-        border-radius: 4px;
+        background-color: #16171b;
+        border: 1px solid #26282e;
+        border-radius: 6px;
     }
     QLabel#hudDot { color: #71717a; font-size: 10px; }
-    QLabel#hudAccount { color: #f4f4f5; font-size: 9.5px; font-weight: 600; }
-    QLabel#hudMetric { color: #a1a1aa; font-size: 9.5px; }
-    QLabel#hudBurn { color: #38bdf8; font-size: 9.5px; }
+    QLabel#hudAccount { color: #f4f4f5; font-size: 10.5px; font-weight: 600; }
+    QLabel#hudMetric { color: #a1a1aa; font-size: 10px; font-weight: 600; }
+    QLabel#hudSafe { color: #71717a; font-size: 9.5px; }
+    QLabel#hudBurn { color: #38bdf8; font-size: 10px; }
     QPushButton#hudControl {
         color: #e4e4e7;
-        background-color: #1f2125;
-        border: 1px solid #2c2f34;
-        border-radius: 3px;
-        padding: 1px 5px;
-        font-size: 9px;
+        background-color: #1f2127;
+        border: 1px solid #2e3138;
+        border-radius: 4px;
+        padding: 1px 7px;
+        font-size: 9.5px;
     }
-    QPushButton#hudControl:hover { background-color: #27292e; }
+    QPushButton#hudControl:hover { background-color: #292c34; border-color: #3a3e47; }
     QPushButton#hudHide {
         color: #71717a;
         background: transparent;
         border: none;
-        font-size: 10px;
+        font-size: 11px;
         padding: 0px 1px;
     }
     QPushButton#hudHide:hover { color: #f87171; }
     """
 
     class FloatingHudPill(QWidget):
-        """Compact frameless mini-HUD (pure Qt widgets, zero Chromium) that follows Antigravity IDE."""
+        """Compact 2-row native sidebar card (pure Qt widgets, zero Chromium) that follows Antigravity IDE."""
 
         def __init__(self):
             super().__init__(
@@ -2200,26 +2212,25 @@ def _run_daemon_inner():
             self.setAttribute(Qt.WA_ShowWithoutActivating, True)
             self.setStyleSheet(HUD_QSS)
             self.setToolTip("Antigravity Control Center")
+            self.setFixedWidth(232)
             self._drag_offset = None
             self._target_hwnd = 0
             self._target_rect = None
             self._win_hooks = []
             self._win_event_cb = None
 
-            row = QHBoxLayout(self)
-            row.setContentsMargins(6, 2, 4, 2)
-            row.setSpacing(4)
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(9, 6, 7, 6)
+            outer.setSpacing(3)
+
+            top_row = QHBoxLayout()
+            top_row.setContentsMargins(0, 0, 0, 0)
+            top_row.setSpacing(5)
 
             self.dot = QLabel("\u25cf")
             self.dot.setObjectName("hudDot")
             self.account_lbl = QLabel("--")
             self.account_lbl.setObjectName("hudAccount")
-            self.gemini_lbl = QLabel("G --%")
-            self.gemini_lbl.setObjectName("hudMetric")
-            self.claude_lbl = QLabel("C --%")
-            self.claude_lbl.setObjectName("hudMetric")
-            self.burn_lbl = QLabel("0.0/s")
-            self.burn_lbl.setObjectName("hudBurn")
 
             self.control_btn = QPushButton("Control")
             self.control_btn.setObjectName("hudControl")
@@ -2231,13 +2242,37 @@ def _run_daemon_inner():
             self.hide_btn.setObjectName("hudHide")
             self.hide_btn.setCursor(Qt.PointingHandCursor)
             self.hide_btn.setToolTip("Hide the mini-HUD")
-            self.hide_btn.setFixedWidth(13)
+            self.hide_btn.setFixedWidth(14)
             self.hide_btn.clicked.connect(self.hide_via_setting)
 
-            for widget in (self.dot, self.account_lbl, self.gemini_lbl, self.claude_lbl, self.burn_lbl):
-                row.addWidget(widget)
-            row.addWidget(self.control_btn)
-            row.addWidget(self.hide_btn)
+            top_row.addWidget(self.dot)
+            top_row.addWidget(self.account_lbl)
+            top_row.addStretch(1)
+            top_row.addWidget(self.control_btn)
+            top_row.addWidget(self.hide_btn)
+
+            bot_row = QHBoxLayout()
+            bot_row.setContentsMargins(0, 0, 0, 0)
+            bot_row.setSpacing(8)
+
+            self.gemini_lbl = QLabel("G --%")
+            self.gemini_lbl.setObjectName("hudMetric")
+            self.claude_lbl = QLabel("C --%")
+            self.claude_lbl.setObjectName("hudMetric")
+            self.safe_lbl = QLabel("Local Safe Mode")
+            self.safe_lbl.setObjectName("hudSafe")
+            self.safe_lbl.setVisible(False)
+            self.burn_lbl = QLabel("0.0 tok/s")
+            self.burn_lbl.setObjectName("hudBurn")
+
+            bot_row.addWidget(self.gemini_lbl)
+            bot_row.addWidget(self.claude_lbl)
+            bot_row.addWidget(self.safe_lbl)
+            bot_row.addStretch(1)
+            bot_row.addWidget(self.burn_lbl)
+
+            outer.addLayout(top_row)
+            outer.addLayout(bot_row)
             self.adjustSize()
 
             self._follow_timer = QTimer(self)
@@ -2311,8 +2346,9 @@ def _run_daemon_inner():
                     return
                 dwmapi = getattr(_hud_ctypes.windll, "dwmapi", None)
                 win_rect = _get_win32_window_rect(user32, dwmapi, self._target_hwnd)
-                if win_rect is None:
-                    self.sync_to_antigravity()
+                if not _is_hud_target_large_enough(win_rect):
+                    if self.isVisible():
+                        self.hide()
                     return
                 self._target_rect = win_rect
                 pw = max(self.width(), 120)
@@ -2419,6 +2455,11 @@ def _run_daemon_inner():
 
             self._target_hwnd = int(target.get("hwnd") or 0)
             win_rect = target["rect"]
+            if not _is_hud_target_large_enough(win_rect):
+                self._target_rect = None
+                if self.isVisible():
+                    self.hide()
+                return
             self._target_rect = win_rect
             pw = max(self.width(), 120)
             ph = max(self.height(), 18)
@@ -2444,8 +2485,8 @@ def _run_daemon_inner():
             if not email or email == "default":
                 return "Not signed in"
             name = str(email).split("@")[0]
-            if len(name) > 11:
-                name = name[:10] + ".."
+            if len(name) > 13:
+                name = name[:12] + ".."
             return name
 
         @staticmethod
@@ -2456,9 +2497,19 @@ def _run_daemon_inner():
                 remaining = bucket.get("remaining")
                 if remaining is None:
                     return None
-                return "%d%%" % int(round(float(remaining)))
+                return int(round(float(remaining)))
             except Exception:
                 return None
+
+        @staticmethod
+        def _pct_color(pct):
+            if pct is None:
+                return "#a1a1aa"
+            if pct >= 50:
+                return "#34d399"
+            if pct >= 20:
+                return "#fbbf24"
+            return "#f87171"
 
         def refresh(self):
             """Refresh live labels + visibility from local caches only. Returns tooltip text."""
@@ -2496,13 +2547,18 @@ def _run_daemon_inner():
                 self.account_lbl.setToolTip(active or "")
 
             quota = quotas.get(active) if isinstance(quotas, dict) and active else None
-            gem = self._pct(quota, "gemini")
-            cla = self._pct(quota, "claude")
+            gem_val = self._pct(quota, "gemini")
+            cla_val = self._pct(quota, "claude")
+            gem = ("%d%%" % gem_val) if gem_val is not None else "--%"
+            cla = ("%d%%" % cla_val) if cla_val is not None else "--%"
             self.gemini_lbl.setVisible(mode != "off")
             self.claude_lbl.setVisible(mode != "off")
-            self.gemini_lbl.setText("G %s" % (gem or "--%"))
-            self.claude_lbl.setText("C %s" % (cla or "--%"))
-            self.burn_lbl.setText("%.1f/s" % burn)
+            self.safe_lbl.setVisible(mode == "off")
+            self.gemini_lbl.setText("G %s" % gem)
+            self.claude_lbl.setText("C %s" % cla)
+            self.gemini_lbl.setStyleSheet("color: %s;" % self._pct_color(gem_val))
+            self.claude_lbl.setStyleSheet("color: %s;" % self._pct_color(cla_val))
+            self.burn_lbl.setText("%.1f tok/s" % burn)
             self.burn_lbl.setToolTip("Local burn: %.1f tok/s" % burn)
             self.adjustSize()
 

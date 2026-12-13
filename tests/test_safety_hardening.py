@@ -432,6 +432,12 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
         rx, ry = app._compute_hud_position(resized, 220, 20, anchor=anchor, offset_x=ox, offset_y=oy)
         self.assertEqual((rx, ry), (1300 - 220 - 170, 50 + 9))
 
+        # Minimum window size gate: hide when window is too narrow/short for sidebar & Settings
+        self.assertTrue(app._is_hud_target_large_enough(win_rect))
+        self.assertFalse(app._is_hud_target_large_enough((0, 0, 700, 900)))
+        self.assertFalse(app._is_hud_target_large_enough((0, 0, 1200, 350)))
+        self.assertFalse(app._is_hud_target_large_enough(None))
+
         # Occlusion checks: another window on primary monitor must NOT occlude pill on left monitor
         pill_rect = (-1072, 1477, -852, 1497)
         self.assertFalse(app._is_rect_occluded(pill_rect, [(0, 0, 2560, 1400)]))
