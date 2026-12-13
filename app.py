@@ -181,14 +181,15 @@ SETTINGS_FILE = os.path.join(SWITCHER_DIR, "settings.json")
 _SETTINGS_LOCK = threading.Lock()
 _ALLOWED_QUOTA_MODES = ("off", "manual_active", "active_auto_5m")
 _ALLOWED_HUD_ANCHORS = ("top-left", "top-right", "bottom-left", "bottom-right")
-_DEFAULT_HUD_MARGIN_X = 160
-_DEFAULT_HUD_MARGIN_Y = 6
+_DEFAULT_HUD_ANCHOR = "bottom-left"
+_DEFAULT_HUD_MARGIN_X = 8
+_DEFAULT_HUD_MARGIN_Y = 74
 _DEFAULT_SETTINGS = {
     "quota_polling_mode": "manual_active",
     "enable_floating_hud": True,
     "hud_x": -1,
     "hud_y": -1,
-    "hud_anchor": "top-right",
+    "hud_anchor": _DEFAULT_HUD_ANCHOR,
     "hud_offset_x": -1,
     "hud_offset_y": -1,
     "enable_opencode_tracking": True,
@@ -1732,9 +1733,20 @@ if os.name == "nt":
         ]
 
     _HUD_WNDENUMPROC = _hud_ctypes.WINFUNCTYPE(_hud_wintypes.BOOL, _hud_wintypes.HWND, _hud_wintypes.LPARAM)
+    _HUD_WINEVENTPROC = _hud_ctypes.WINFUNCTYPE(
+        None,
+        _hud_wintypes.HANDLE,
+        _hud_wintypes.DWORD,
+        _hud_wintypes.HWND,
+        _hud_wintypes.LONG,
+        _hud_wintypes.LONG,
+        _hud_wintypes.DWORD,
+        _hud_wintypes.DWORD,
+    )
 else:
     _HUD_RECT = None
     _HUD_WNDENUMPROC = None
+    _HUD_WINEVENTPROC = None
 
 
 def _get_process_basename(pid):
@@ -1786,18 +1798,18 @@ def _is_rect_occluded(pill_rect, occluders):
     return False
 
 
-def _compute_hud_position(win_rect, pill_w, pill_h, anchor="top-right", offset_x=-1, offset_y=-1):
+def _compute_hud_position(win_rect, pill_w, pill_h, anchor=_DEFAULT_HUD_ANCHOR, offset_x=-1, offset_y=-1):
     """Compute (x, y) clamped inside win_rect for the given anchor and edge offsets."""
     wl, wt, wr, wb = win_rect
     pw = max(int(pill_w), 1)
     ph = max(int(pill_h), 1)
     if offset_x is None or offset_y is None or int(offset_x) < 0 or int(offset_y) < 0:
-        anchor = "top-right"
+        anchor = _DEFAULT_HUD_ANCHOR
         ox = _DEFAULT_HUD_MARGIN_X
         oy = _DEFAULT_HUD_MARGIN_Y
     else:
         if anchor not in _ALLOWED_HUD_ANCHORS:
-            anchor = "top-right"
+            anchor = _DEFAULT_HUD_ANCHOR
         ox = max(0, int(offset_x))
         oy = max(0, int(offset_y))
 
@@ -2151,16 +2163,16 @@ def _run_daemon_inner():
         border: 1px solid #2c2f34;
         border-radius: 4px;
     }
-    QLabel#hudDot { color: #71717a; font-size: 11px; }
-    QLabel#hudAccount { color: #f4f4f5; font-size: 10px; font-weight: 600; }
-    QLabel#hudMetric { color: #a1a1aa; font-size: 10px; }
-    QLabel#hudBurn { color: #38bdf8; font-size: 10px; }
+    QLabel#hudDot { color: #71717a; font-size: 10px; }
+    QLabel#hudAccount { color: #f4f4f5; font-size: 9.5px; font-weight: 600; }
+    QLabel#hudMetric { color: #a1a1aa; font-size: 9.5px; }
+    QLabel#hudBurn { color: #38bdf8; font-size: 9.5px; }
     QPushButton#hudControl {
         color: #e4e4e7;
         background-color: #1f2125;
         border: 1px solid #2c2f34;
         border-radius: 3px;
-        padding: 1px 7px;
+        padding: 1px 5px;
         font-size: 9px;
     }
     QPushButton#hudControl:hover { background-color: #27292e; }
@@ -2168,8 +2180,8 @@ def _run_daemon_inner():
         color: #71717a;
         background: transparent;
         border: none;
-        font-size: 11px;
-        padding: 0px 2px;
+        font-size: 10px;
+        padding: 0px 1px;
     }
     QPushButton#hudHide:hover { color: #f87171; }
     """
@@ -2189,11 +2201,14 @@ def _run_daemon_inner():
             self.setStyleSheet(HUD_QSS)
             self.setToolTip("Antigravity Control Center")
             self._drag_offset = None
+            self._target_hwnd = 0
             self._target_rect = None
+            self._win_hooks = []
+            self._win_event_cb = None
 
             row = QHBoxLayout(self)
-            row.setContentsMargins(7, 3, 5, 3)
-            row.setSpacing(6)
+            row.setContentsMargins(6, 2, 4, 2)
+            row.setSpacing(4)
 
             self.dot = QLabel("\u25cf")
             self.dot.setObjectName("hudDot")
@@ -2203,7 +2218,7 @@ def _run_daemon_inner():
             self.gemini_lbl.setObjectName("hudMetric")
             self.claude_lbl = QLabel("C --%")
             self.claude_lbl.setObjectName("hudMetric")
-            self.burn_lbl = QLabel("0.0 tok/s")
+            self.burn_lbl = QLabel("0.0/s")
             self.burn_lbl.setObjectName("hudBurn")
 
             self.control_btn = QPushButton("Control")
@@ -2216,7 +2231,7 @@ def _run_daemon_inner():
             self.hide_btn.setObjectName("hudHide")
             self.hide_btn.setCursor(Qt.PointingHandCursor)
             self.hide_btn.setToolTip("Hide the mini-HUD")
-            self.hide_btn.setFixedWidth(16)
+            self.hide_btn.setFixedWidth(13)
             self.hide_btn.clicked.connect(self.hide_via_setting)
 
             for widget in (self.dot, self.account_lbl, self.gemini_lbl, self.claude_lbl, self.burn_lbl):
@@ -2226,8 +2241,94 @@ def _run_daemon_inner():
             self.adjustSize()
 
             self._follow_timer = QTimer(self)
-            self._follow_timer.setInterval(120)
+            self._follow_timer.setInterval(200)
             self._follow_timer.timeout.connect(self.sync_to_antigravity)
+
+        def _install_win_hooks(self):
+            """Attach out-of-context WinEvent hooks for zero-lag window move/resize/focus tracking."""
+            if os.name != "nt" or _HUD_WINEVENTPROC is None or self._win_hooks:
+                return
+            try:
+                user32 = _hud_ctypes.windll.user32
+                flags = 0x0000 | 0x0002  # WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+
+                def _on_win_event(_hook, event, hwnd, id_object, id_child, _thread, _time):
+                    try:
+                        ihwnd = int(hwnd or 0)
+                        if event == 0x800B:  # EVENT_OBJECT_LOCATIONCHANGE
+                            if id_object != 0 or id_child != 0:
+                                return
+                            if ihwnd and ihwnd == self._target_hwnd:
+                                self._fast_reposition_to_target()
+                            return
+                        if event == 0x000A:  # EVENT_SYSTEM_MOVESIZESTART
+                            if ihwnd and ihwnd == self._target_hwnd:
+                                self._follow_timer.setInterval(16)
+                                self._fast_reposition_to_target()
+                            return
+                        if event == 0x000B:  # EVENT_SYSTEM_MOVESIZEEND
+                            self._follow_timer.setInterval(200)
+                            self.sync_to_antigravity()
+                            return
+                        if event in (0x0003, 0x0016, 0x0017):  # FOREGROUND, MINIMIZESTART, MINIMIZEEND
+                            self.sync_to_antigravity()
+                    except Exception:
+                        pass
+
+                self._win_event_cb = _HUD_WINEVENTPROC(_on_win_event)
+                for ev_min, ev_max in ((0x0003, 0x0017), (0x800B, 0x800B)):
+                    hook = user32.SetWinEventHook(ev_min, ev_max, 0, self._win_event_cb, 0, 0, flags)
+                    if hook:
+                        self._win_hooks.append(hook)
+            except Exception:
+                pass
+
+        def _uninstall_win_hooks(self):
+            if os.name != "nt" or not self._win_hooks:
+                self._win_hooks = []
+                self._win_event_cb = None
+                return
+            try:
+                user32 = _hud_ctypes.windll.user32
+                for hook in self._win_hooks:
+                    try:
+                        user32.UnhookWinEvent(hook)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            self._win_hooks = []
+            self._win_event_cb = None
+
+        def _fast_reposition_to_target(self):
+            """Single-HWND move/resize fast path (<10us) called directly from WinEvent location hooks."""
+            if self._drag_offset is not None or not self._target_hwnd or os.name != "nt":
+                return
+            try:
+                user32 = _hud_ctypes.windll.user32
+                if not user32.IsWindowVisible(self._target_hwnd) or user32.IsIconic(self._target_hwnd):
+                    self.sync_to_antigravity()
+                    return
+                dwmapi = getattr(_hud_ctypes.windll, "dwmapi", None)
+                win_rect = _get_win32_window_rect(user32, dwmapi, self._target_hwnd)
+                if win_rect is None:
+                    self.sync_to_antigravity()
+                    return
+                self._target_rect = win_rect
+                pw = max(self.width(), 120)
+                ph = max(self.height(), 18)
+                x, y = _compute_hud_position(
+                    win_rect,
+                    pw,
+                    ph,
+                    anchor=get_setting("hud_anchor", _DEFAULT_HUD_ANCHOR),
+                    offset_x=get_setting("hud_offset_x", -1),
+                    offset_y=get_setting("hud_offset_y", -1),
+                )
+                if (self.x(), self.y()) != (x, y):
+                    self.move(x, y)
+            except Exception:
+                pass
 
         # ---- drag anywhere on the pill background ------------------------
         def mousePressEvent(self, event):
@@ -2249,17 +2350,19 @@ def _run_daemon_inner():
                 self._drag_offset = None
                 try:
                     if self._target_rect is not None:
+                        pw = max(self.width(), 120)
+                        ph = max(self.height(), 18)
                         anchor, ox, oy = _compute_hud_anchor_offsets(
                             self._target_rect,
                             int(self.x()),
                             int(self.y()),
-                            max(self.width(), 170),
-                            max(self.height(), 22),
+                            pw,
+                            ph,
                         )
                         nx, ny = _compute_hud_position(
                             self._target_rect,
-                            max(self.width(), 170),
-                            max(self.height(), 22),
+                            pw,
+                            ph,
                             anchor=anchor,
                             offset_x=ox,
                             offset_y=oy,
@@ -2289,9 +2392,13 @@ def _run_daemon_inner():
                 enabled = True
             if not enabled:
                 self._follow_timer.stop()
+                self._uninstall_win_hooks()
+                self._target_hwnd = 0
+                self._target_rect = None
                 if self.isVisible():
                     self.hide()
                 return
+            self._install_win_hooks()
             if not self._follow_timer.isActive():
                 self._follow_timer.start()
             if self._drag_offset is not None:
@@ -2304,20 +2411,22 @@ def _run_daemon_inner():
                 own_hwnd = 0
             target = _find_antigravity_hud_target(own_hwnd=own_hwnd)
             if target is None:
+                self._target_hwnd = 0
                 self._target_rect = None
                 if self.isVisible():
                     self.hide()
                 return
 
+            self._target_hwnd = int(target.get("hwnd") or 0)
             win_rect = target["rect"]
             self._target_rect = win_rect
-            pw = max(self.width(), 170)
-            ph = max(self.height(), 22)
+            pw = max(self.width(), 120)
+            ph = max(self.height(), 18)
             x, y = _compute_hud_position(
                 win_rect,
                 pw,
                 ph,
-                anchor=get_setting("hud_anchor", "top-right"),
+                anchor=get_setting("hud_anchor", _DEFAULT_HUD_ANCHOR),
                 offset_x=get_setting("hud_offset_x", -1),
                 offset_y=get_setting("hud_offset_y", -1),
             )
@@ -2335,8 +2444,8 @@ def _run_daemon_inner():
             if not email or email == "default":
                 return "Not signed in"
             name = str(email).split("@")[0]
-            if len(name) > 16:
-                name = name[:15] + ".."
+            if len(name) > 11:
+                name = name[:10] + ".."
             return name
 
         @staticmethod
@@ -2393,7 +2502,8 @@ def _run_daemon_inner():
             self.claude_lbl.setVisible(mode != "off")
             self.gemini_lbl.setText("G %s" % (gem or "--%"))
             self.claude_lbl.setText("C %s" % (cla or "--%"))
-            self.burn_lbl.setText("%.1f tok/s" % burn)
+            self.burn_lbl.setText("%.1f/s" % burn)
+            self.burn_lbl.setToolTip("Local burn: %.1f tok/s" % burn)
             self.adjustSize()
 
             self.apply_visibility()
@@ -2419,6 +2529,7 @@ def _run_daemon_inner():
         def hide_via_setting(self):
             """Hide the pill and persist enable_floating_hud = False."""
             self._follow_timer.stop()
+            self._uninstall_win_hooks()
             try:
                 update_settings({"enable_floating_hud": False})
             except Exception:
@@ -2433,6 +2544,8 @@ def _run_daemon_inner():
     def _hide_hud():
         try:
             if FLOATING_HUD is not None:
+                FLOATING_HUD._follow_timer.stop()
+                FLOATING_HUD._uninstall_win_hooks()
                 FLOATING_HUD.hide()
         except Exception:
             pass
