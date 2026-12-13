@@ -983,7 +983,9 @@ class TestCombinedMerges(OpenCodeTrackerTestBase):
         self.assertEqual(hourly[11]["total_tokens"], 50)
 
 
-class TestOpenCodeGoUsage(OpenCodeTrackerTestBase):
+class GoUsageFixtureMixin:
+    """Shared OpenCode Go credential/usage fixtures for usage + pace tests."""
+
     TOKEN = "sk-test-secret-token-1234567890"
 
     class FakeResponse:
@@ -1029,13 +1031,13 @@ class TestOpenCodeGoUsage(OpenCodeTrackerTestBase):
         )
         conn.commit()
 
-    def add_go_turn(self, conn):
-        base = self.now_ms - 60_000
+    def add_go_turn(self, conn, created_ms=None, token_count=1000):
+        base = self.now_ms - 60_000 if created_ms is None else int(created_ms)
         self.add_v2_session(conn, "G1", title="Go session", provider="opencode-go",
                             model="deepseek-v4.1-flash", created=base, updated=base,
                             idle_outcome="succeeded", time_busy=base)
-        msg = _assistant_v2("GM1", "G1", base, input_tokens=1000, output_tokens=100,
-                            reasoning_tokens=100, cache_read=500,
+        msg = _assistant_v2("GM1", "G1", base, input_tokens=token_count,
+                            output_tokens=100, reasoning_tokens=100, cache_read=500,
                             first_token=base + 1000, streamed=base + 3000,
                             completed=base + 4000, seq=1)
         self.add_v2_message(conn, msg[0], msg[1], "assistant", msg[5], msg[4],
@@ -1069,6 +1071,8 @@ class TestOpenCodeGoUsage(OpenCodeTrackerTestBase):
         kwargs.setdefault("models_path", self.models_path)
         return ot.get_opencode_go_usage(**kwargs)
 
+
+class TestOpenCodeGoUsage(GoUsageFixtureMixin, OpenCodeTrackerTestBase):
     # -- tests -------------------------------------------------------------
 
     def test_disabled_makes_no_sqlite_or_network_calls(self):
@@ -1291,6 +1295,258 @@ class TestOpenCodeGoUsage(OpenCodeTrackerTestBase):
         )
         self.assertEqual(credential["token"], self.TOKEN)
         self.assertEqual(credential["source"], "db")
+
+
+class TestOpenCodeMonthlyPace(GoUsageFixtureMixin, OpenCodeTrackerTestBase):
+    """Monthly usage/pace series derived from the live cycle + local turns."""
+
+    # -- helpers -----------------------------------------------------------
+
+    def _local_date(self, ms):
+        local_tz = datetime.now(timezone.utc).astimezone().tzinfo
+        return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).astimezone(local_tz).date()
+
+    def _cycle(self, days_remaining=10):
+        """Return (resets_at, cycle_start) anchored to a UTC-midday clock."""
+        now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+        resets = now + timedelta(days=days_remaining)
+        return resets, ot._subtract_one_month(resets)
+
+    def _monthly_payload(self, percent, resets):
+        now = datetime.now(timezone.utc)
+        return {
+            "usage": {
+                "rolling": {
+                    "percent": 5,
+                    "resetsAt": (now + timedelta(hours=2)).isoformat(),
+                },
+                "weekly": {
+                    "percent": 20,
+                    "resetsAt": (now + timedelta(days=3)).isoformat(),
+                },
+                "monthly": {
+                    "percent": percent,
+                    "resetsAt": resets.isoformat(),
+                },
+            }
+        }
+
+    def _add_go_turns(self, conn, stamps):
+        """Insert one opencode-go turn per timestamp, returning their message ids."""
+        sessions = {}
+        ids = []
+        for index, created in enumerate(stamps):
+            sid = sessions.get(created)
+            if sid is None:
+                sid = "P%d" % len(sessions)
+                sessions[created] = sid
+                self.add_v2_session(
+                    conn, sid, title="Go pace %d" % index, provider="opencode-go",
+                    model="deepseek-v4.1-flash", created=created, updated=created,
+                    idle_outcome="succeeded", time_busy=created,
+                )
+            mid = "PM%d" % index
+            msg = _assistant_v2(
+                mid, sid, created, input_tokens=1000, output_tokens=100,
+                reasoning_tokens=100, cache_read=500,
+                first_token=created + 1000, streamed=created + 3000,
+                completed=created + 4000, seq=index + 1,
+            )
+            self.add_v2_message(conn, msg[0], msg[1], "assistant", msg[5], msg[4],
+                                msg[2], msg[3])
+            ids.append(mid)
+        return ids
+
+    def _fetch(self, percent, resets, **kwargs):
+        fake = self.FakeResponse(self._monthly_payload(percent, resets))
+        with mock.patch.object(ot.urllib.request, "urlopen", return_value=fake):
+            return self.usage(force_refresh=True, **kwargs)
+
+    # -- tests -------------------------------------------------------------
+
+    def test_subtract_one_month_edge_cases(self):
+        jan5 = datetime(2027, 1, 5, 12, 30, 45, tzinfo=timezone.utc)
+        self.assertEqual(
+            ot._subtract_one_month(jan5),
+            datetime(2026, 12, 5, 12, 30, 45, tzinfo=timezone.utc),
+        )
+        mar31 = datetime(2026, 3, 31, 8, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            ot._subtract_one_month(mar31),
+            datetime(2026, 2, 28, 8, 0, 0, tzinfo=timezone.utc),
+        )
+        leap = datetime(2024, 3, 31, 8, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(
+            ot._subtract_one_month(leap),
+            datetime(2024, 2, 29, 8, 0, 0, tzinfo=timezone.utc),
+        )
+
+    def test_multi_day_local_turns_drive_the_curve(self):
+        resets, cycle_start = self._cycle()
+        day2 = int((cycle_start + timedelta(days=2)).timestamp() * 1000)
+        day4 = int((cycle_start + timedelta(days=4)).timestamp() * 1000)
+
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        self._add_go_turns(conn, [day2, day2 + 60_000, day4])
+        conn.close()
+        self.write_models()
+
+        pace = self._fetch(10.0, resets)["monthly_pace"]
+        self.assertIsNotNone(pace)
+        self.assertTrue(pace["has_local_daily"])
+        self.assertEqual(pace["percent_used"], 10.0)
+        self.assertEqual(pace["points"][-1]["used_pct"], 10.0)
+
+        # Points cover every day from cycle start through today inclusive.
+        self.assertEqual(len(pace["points"]), pace["today_index"] + 1)
+        self.assertEqual(pace["points"][0]["date"], pace["cycle_start_date"])
+        self.assertEqual(pace["points"][-1]["date"], pace["today_date"])
+
+        by_day = {p["date"]: p for p in pace["points"]}
+        self.assertEqual(by_day[self._local_date(day2).isoformat()]["requests"], 2)
+        self.assertEqual(by_day[self._local_date(day4).isoformat()]["requests"], 1)
+        self.assertEqual(pace["total_requests"], 3)
+
+        # Daily deltas telescope exactly to the live cumulative total.
+        self.assertAlmostEqual(
+            sum(p["day_pct"] for p in pace["points"]), 10.0, places=3
+        )
+        for earlier, later in zip(pace["points"], pace["points"][1:]):
+            self.assertGreaterEqual(later["used_pct"], earlier["used_pct"])
+
+        # Projection stays anchored to the live percentage and elapsed window.
+        start = datetime.fromisoformat(pace["cycle_start"])
+        end = datetime.fromisoformat(pace["cycle_end"])
+        now = datetime.now(timezone.utc)
+        expected = round(
+            min(999.0, 10.0 * ((end - start).total_seconds()
+                               / max(86400.0, (now - start).total_seconds()))), 1
+        )
+        self.assertAlmostEqual(pace["projected_pct"], expected, delta=0.2)
+
+    def test_turns_before_cycle_start_are_excluded(self):
+        resets, cycle_start = self._cycle()
+        before = int((cycle_start - timedelta(days=2)).timestamp() * 1000)
+        inside = int((cycle_start + timedelta(days=1)).timestamp() * 1000)
+
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        self._add_go_turns(conn, [before, inside])
+        conn.close()
+        self.write_models()
+
+        pace = self._fetch(12.0, resets)["monthly_pace"]
+        self.assertIsNotNone(pace)
+        self.assertEqual(pace["total_requests"], 1)
+        self.assertEqual(
+            sum(p["requests"] for p in pace["points"]
+                if p["date"] == self._local_date(before).isoformat()),
+            0,
+        )
+
+    def test_zero_local_turns_uses_baseline_ramp(self):
+        resets, _cycle_start = self._cycle()
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        conn.close()
+
+        pace = self._fetch(9.5, resets)["monthly_pace"]
+        self.assertIsNotNone(pace)
+        self.assertFalse(pace["has_local_daily"])
+        self.assertEqual(pace["weight_source"], "none")
+        self.assertEqual(pace["points"][-1]["used_pct"], 9.5)
+        self.assertEqual(pace["total_requests"], 0)
+        self.assertGreater(pace["projected_pct"], 0.0)
+        self.assertAlmostEqual(
+            sum(p["day_pct"] for p in pace["points"]), 9.5, places=3
+        )
+
+    def test_zero_monthly_usage_has_zero_series(self):
+        resets, _cycle_start = self._cycle()
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        conn.close()
+
+        pace = self._fetch(0, resets)["monthly_pace"]
+        self.assertIsNotNone(pace)
+        self.assertEqual(pace["percent_used"], 0.0)
+        self.assertEqual(pace["projected_pct"], 0.0)
+        self.assertTrue(all(p["used_pct"] == 0.0 for p in pace["points"]))
+        self.assertTrue(all(p["day_pct"] == 0.0 for p in pace["points"]))
+
+    def test_over_100_projection_on_short_elapsed_cycle(self):
+        now = datetime(2026, 6, 9, 12, 0, 0, tzinfo=timezone.utc)
+        window = {
+            "percent_used": 40.0,
+            "resets_at": datetime(2026, 7, 5, 12, 0, 0, tzinfo=timezone.utc).isoformat(),
+        }
+        pace = ot._build_monthly_pace(
+            window, db_path=str(self.root / "missing.db"),
+            models_path=self.models_path, now_dt=now,
+        )
+        self.assertIsNotNone(pace)
+        self.assertEqual(pace["cycle_start_date"], "2026-06-05")
+        self.assertEqual(pace["cycle_end_date"], "2026-07-05")
+        self.assertEqual(pace["total_days"], 30)
+        self.assertEqual(pace["elapsed_days"], 4.0)
+        self.assertEqual(pace["projected_pct"], 300.0)
+        self.assertEqual(pace["points"][-1]["used_pct"], 40.0)
+
+    def test_missing_monthly_window_returns_none(self):
+        self.assertIsNone(ot._build_monthly_pace(None))
+        self.assertIsNone(ot._build_monthly_pace({"percent_used": 10.0}))
+        self.assertIsNone(ot._build_monthly_pace({"resets_at": "not-a-date"}))
+
+    def test_disabled_and_auth_error_skip_pace(self):
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        conn.close()
+
+        with mock.patch.object(ot.sqlite3, "connect",
+                               side_effect=AssertionError("must not open sqlite")):
+            with mock.patch.object(ot.urllib.request, "urlopen",
+                                   side_effect=AssertionError("must not use network")):
+                disabled = self.usage(enabled=False)
+        self.assertEqual(disabled, {"available": False, "detected": False, "enabled": False})
+
+        err = ot.urllib.error.HTTPError(
+            ot.OPENCODE_GO_USAGE_URL, 401, "Unauthorized", {}, None
+        )
+        with mock.patch.object(ot.urllib.request, "urlopen", side_effect=err):
+            res = self.usage(force_refresh=True)
+        self.assertTrue(res["auth_error"])
+        self.assertIsNone(res["monthly_pace"])
+
+    def test_allow_network_false_recomputes_pace_from_local_db(self):
+        resets, cycle_start = self._cycle()
+        inside = int((cycle_start + timedelta(days=1)).timestamp() * 1000)
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        self._add_go_turns(conn, [inside])
+        conn.close()
+        self.write_models()
+
+        first = self._fetch(7.0, resets)
+        self.assertIsNotNone(first["monthly_pace"])
+
+        # Force the cached snapshot past its TTL so the non-blocking branch runs.
+        key = ot._go_usage_key(self.db_path, self.auth_path)
+        with ot._GO_USAGE_LOCK:
+            ot._GO_USAGE_CACHE_AT[key] = time.time() - 10_000
+
+        with mock.patch.object(ot.urllib.request, "urlopen",
+                               side_effect=AssertionError("must not use network")):
+            again = self.usage(allow_network=False)
+
+        self.assertTrue(again["stale"])
+        pace = again["monthly_pace"]
+        self.assertIsNotNone(pace)
+        self.assertTrue(pace["has_local_daily"])
+        self.assertEqual(pace["total_requests"], 1)
+        dumped = json.dumps(pace)
+        self.assertNotIn(self.TOKEN, dumped)
+        self.assertNotIn("Bearer", dumped)
 
 
 if __name__ == "__main__":

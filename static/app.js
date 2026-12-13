@@ -24,6 +24,8 @@ let currentState = null;
     let sessionsOpencodeScope = 'opencode-go';
     let opencodeStatus = null;
     let opencodeAvailable = false;
+    let _lastOpenCodePaceData = null;
+    let _paceResizeTimer = null;
 
     // Native Window Dragging on Header
     const header = document.getElementById('header-bar');
@@ -156,6 +158,11 @@ let currentState = null;
         loadAnalytics();
       } else if (tabId === 'sessions') {
         loadFleetSessions();
+      } else if (tabId === 'accounts') {
+        // Re-render the pace SVG at the exact container width after re-showing.
+        if (_lastOpenCodePaceData) {
+          setTimeout(function () { renderOpenCodeMonthlyPaceChart(_lastOpenCodePaceData); }, 0);
+        }
       }
     }
 
@@ -897,6 +904,17 @@ let currentState = null;
         if (currentTab === 'analytics') loadAnalytics();
         else if (currentTab === 'sessions') loadFleetSessions();
       }
+    }
+
+    function openOpenCodeAnalytics() {
+      if (opencodeAvailable) {
+        userPickedAnalyticsSource = true;
+        analyticsSource = 'opencode';
+        const aSel = document.getElementById('analytics-source-select');
+        if (aSel) aSel.value = 'opencode';
+        _updateOpenCodeModelSelectVisibility();
+      }
+      switchTab('analytics');
     }
 
     function setAnalyticsSource(src) {
@@ -1644,6 +1662,8 @@ async function loadAnalytics() {
           + _ocUsageWindow('Monthly Limit', windows.monthly, true, isLoading);
       }
 
+      renderOpenCodeMonthlyPaceChart((usage && usage.monthly_pace) ? usage.monthly_pace : null);
+
       const topModelEl = document.getElementById('oc-acc-top-model');
       if (topModelEl) {
         const topModel = local.top_model ? String(local.top_model) : '';
@@ -1672,6 +1692,354 @@ async function loadAnalytics() {
           + ` · ${Number(local.active_workers || 0)} active worker(s)`;
       }
     }
+
+    // ------------------------------------------------------------------
+    // Monthly Usage & Pace Chart (OpenCode Go card)
+    // Pure SVG, Chromium 83 / QtWebEngine 5.15 safe (no ES2021+ APIs).
+    // ------------------------------------------------------------------
+    function _paceNum(v) {
+      const n = Math.round(Number(v) * 10) / 10;
+      if (!isFinite(n)) return '0';
+      return Number.isInteger(n) ? String(n) : n.toFixed(1);
+    }
+
+    function _paceDateInfo(pace, idx) {
+      const parts = String((pace && pace.cycle_start_date) || '').split('-');
+      const year = Number(parts[0]) || 2026;
+      const month = (Number(parts[1]) || 1) - 1;
+      const day = Number(parts[2]) || 1;
+      const dt = new Date(Date.UTC(year, month, day + idx));
+      const dows = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      const mons = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      return {
+        short: mons[dt.getUTCMonth()].toUpperCase() + ' ' + dt.getUTCDate(),
+        full: dows[dt.getUTCDay()] + ', ' + mons[dt.getUTCMonth()] + ' ' + dt.getUTCDate(),
+      };
+    }
+
+    function renderOpenCodeMonthlyPaceChart(pace) {
+      const section = document.getElementById('oc-acc-pace-section');
+      const wrap = document.getElementById('oc-pace-chart-wrap');
+      const host = document.getElementById('oc-pace-svg-host');
+      const tooltip = document.getElementById('oc-pace-tooltip');
+      const xaxis = document.getElementById('oc-pace-xaxis');
+      const titleEl = document.getElementById('oc-pace-title');
+      const subEl = document.getElementById('oc-pace-sub');
+      if (!section) return;
+
+      const hasPoints = Boolean(pace && pace.points && pace.points.length);
+      _lastOpenCodePaceData = hasPoints ? pace : null;
+      if (!hasPoints) {
+        section.classList.add('opt-hidden');
+        if (host) host.innerHTML = '';
+        if (xaxis) xaxis.innerHTML = '';
+        if (tooltip) tooltip.classList.add('opt-hidden');
+        return;
+      }
+      section.classList.remove('opt-hidden');
+
+      const percentUsed = Number(pace.percent_used) || 0;
+      const projected = Number(pace.projected_pct) || 0;
+      const pts = pace.points;
+      const totalDays = Math.max(1, Number(pace.total_days) || 1);
+      let todayIndex = Number(pace.today_index);
+      if (!isFinite(todayIndex)) todayIndex = pts.length - 1;
+      todayIndex = Math.max(0, Math.min(totalDays, todayIndex));
+
+      if (titleEl) {
+        titleEl.innerText = 'Monthly ' + _paceNum(percentUsed) + '% used';
+        titleEl.title = _paceNum(percentUsed) + '% of the monthly OpenCode Go quota used';
+      }
+      if (subEl) {
+        const renews = pace.renews_label ? String(pace.renews_label) : '';
+        subEl.innerHTML = 'Go usage'
+          + (renews ? ' &middot; Renews ' + _escHtml(renews) : '')
+          + ' &middot; <span class="' + (projected > 100 ? 'oc-pace-over' : '') + '">On pace for '
+          + _escHtml(_paceNum(projected)) + '%</span>';
+        subEl.title = pace.has_local_daily
+          ? 'Daily curve apportioned from local OpenCode Go logs and anchored to live monthly quota'
+          : 'Linear monthly baseline anchored to live monthly quota (no local cycle logs yet)';
+      }
+
+      const width = Math.max(280, Math.round((wrap && wrap.clientWidth) || 720));
+      const height = 148;
+      const padL = 40;
+      const padR = 16;
+      const padT = 18;
+      const padB = 8;
+      const plotW = Math.max(1, width - padL - padR);
+      const plotH = Math.max(1, height - padT - padB);
+      const baseline = height - padB;
+
+      function xFor(index) { return padL + (index / totalDays) * plotW; }
+
+      let yMax = 150;
+      const peak = Math.max(percentUsed, projected);
+      if (peak > 140) {
+        yMax = 200;
+        while (yMax < peak + 10) yMax += 50;
+      }
+      const tickStep = yMax <= 250 ? 50 : 100;
+      const ticks = [];
+      for (let t = 0; t <= yMax; t += tickStep) ticks.push(t);
+
+      function yFor(value) {
+        const clamped = Math.min(Math.max(Number(value) || 0, 0), yMax);
+        return padT + (1 - clamped / yMax) * plotH;
+      }
+
+      const paceColor = projected > 100 ? '#e55333' : '#dfb457';
+
+      const actual = [];
+      for (let i = 0; i < pts.length; i++) {
+        const p = pts[i] || {};
+        let dayIndex = Number(p.day_index);
+        if (!isFinite(dayIndex)) dayIndex = i;
+        if (dayIndex < 0 || dayIndex > todayIndex) continue;
+        actual.push({
+          idx: dayIndex,
+          x: xFor(dayIndex),
+          y: yFor(Number(p.used_pct) || 0),
+          pt: p,
+        });
+      }
+      if (!actual.length) {
+        actual.push({ idx: todayIndex, x: xFor(todayIndex), y: yFor(percentUsed), pt: null });
+      } else if (actual[actual.length - 1].idx < todayIndex) {
+        actual.push({ idx: todayIndex, x: xFor(todayIndex), y: yFor(percentUsed), pt: null });
+      }
+      const lastActual = actual[actual.length - 1];
+      const todayX = xFor(todayIndex);
+      const todayY = yFor(percentUsed);
+      const endX = xFor(totalDays);
+      const projY = yFor(projected);
+
+      const polyPoints = [];
+      for (let i = 0; i < actual.length; i++) {
+        polyPoints.push(actual[i].x.toFixed(1) + ',' + actual[i].y.toFixed(1));
+      }
+      const areaPoints = lastActual.x.toFixed(1) + ',' + baseline
+        + ' ' + polyPoints.join(' ')
+        + ' ' + actual[0].x.toFixed(1) + ',' + baseline;
+
+      const projLabel = _paceNum(projected) + '%';
+      const projLabelX = Math.min(endX + 2, width - 3);
+
+      const svg = [];
+      svg.push('<svg class="oc-pace-svg" width="' + width + '" height="' + height
+        + '" viewBox="0 0 ' + width + ' ' + height
+        + '" role="img" aria-label="Monthly usage and pace chart">');
+      svg.push('<defs>');
+      svg.push('<linearGradient id="ocPaceAreaFill" x1="0" y1="0" x2="0" y2="1">'
+        + '<stop offset="0%" stop-color="rgba(82,196,126,0.14)"/>'
+        + '<stop offset="100%" stop-color="rgba(82,196,126,0)"/></linearGradient>');
+      svg.push('<pattern id="ocPaceHatch" width="7" height="7" patternUnits="userSpaceOnUse"'
+        + ' patternTransform="rotate(-45)"><line x1="0" y1="0" x2="0" y2="7" stroke="'
+        + paceColor + '" stroke-width="1" opacity="0.18"/></pattern>');
+      svg.push('</defs>');
+
+      // Gridlines + Y-axis labels.
+      for (let t = 0; t < ticks.length; t++) {
+        const tick = ticks[t];
+        const y = yFor(tick);
+        if (tick === 100) {
+          svg.push('<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (width - padR)
+            + '" y2="' + y.toFixed(1) + '" stroke="#4a4842" stroke-width="1" stroke-dasharray="3 4"/>');
+        } else {
+          svg.push('<line class="oc-pace-grid" x1="' + padL + '" y1="' + y.toFixed(1)
+            + '" x2="' + (width - padR) + '" y2="' + y.toFixed(1) + '"/>');
+        }
+        svg.push('<text class="oc-pace-ylabel" x="' + (padL - 8) + '" y="' + (y + 3.5).toFixed(1)
+          + '" text-anchor="end">' + tick + '%</text>');
+      }
+
+      // Today divider.
+      svg.push('<line class="oc-pace-today-line" x1="' + todayX.toFixed(1) + '" y1="' + padT
+        + '" x2="' + todayX.toFixed(1) + '" y2="' + baseline + '"/>');
+
+      // Actual cumulative area + line.
+      svg.push('<polygon fill="url(#ocPaceAreaFill)" points="' + areaPoints + '"/>');
+      svg.push('<polyline fill="none" stroke="#52c47e" stroke-width="2" stroke-linejoin="round"'
+        + ' stroke-linecap="round" points="' + polyPoints.join(' ') + '"/>');
+
+      // Projected pace hatch + line.
+      svg.push('<polygon fill="url(#ocPaceHatch)" points="'
+        + todayX.toFixed(1) + ',' + todayY.toFixed(1)
+        + ' ' + endX.toFixed(1) + ',' + projY.toFixed(1)
+        + ' ' + endX.toFixed(1) + ',' + baseline
+        + ' ' + todayX.toFixed(1) + ',' + baseline + '"/>');
+      svg.push('<line x1="' + todayX.toFixed(1) + '" y1="' + todayY.toFixed(1)
+        + '" x2="' + endX.toFixed(1) + '" y2="' + projY.toFixed(1)
+        + '" stroke="' + paceColor + '" stroke-width="1.75" stroke-linecap="round"/>');
+
+      // Today endpoint glow.
+      svg.push('<circle cx="' + todayX.toFixed(1) + '" cy="' + todayY.toFixed(1)
+        + '" r="7" fill="rgba(82,196,126,0.22)"/>');
+      svg.push('<circle cx="' + todayX.toFixed(1) + '" cy="' + todayY.toFixed(1)
+        + '" r="3.2" fill="#191917" stroke="#52c47e" stroke-width="2"/>');
+
+      // Renewal endpoint glow + label.
+      svg.push('<circle cx="' + endX.toFixed(1) + '" cy="' + projY.toFixed(1)
+        + '" r="7" fill="' + (projected > 100 ? 'rgba(229,83,51,0.22)' : 'rgba(223,180,87,0.22)') + '"/>');
+      svg.push('<circle cx="' + endX.toFixed(1) + '" cy="' + projY.toFixed(1)
+        + '" r="3.2" fill="#191917" stroke="' + paceColor + '" stroke-width="2"/>');
+      svg.push('<text class="oc-pace-endlabel" x="' + projLabelX.toFixed(1) + '" y="'
+        + Math.max(11, projY - 9).toFixed(1) + '" text-anchor="end" fill="' + paceColor + '">'
+        + projLabel + '</text>');
+
+      // Hover crosshair group (populated on mousemove).
+      svg.push('<g id="oc-pace-hover" style="display:none">'
+        + '<line id="oc-pace-cross" class="oc-pace-cross" x1="0" y1="' + padT + '" x2="0" y2="' + baseline + '"/>'
+        + '<circle id="oc-pace-hover-halo" r="7" fill="rgba(242,240,234,0.16)"/>'
+        + '<circle id="oc-pace-hover-ring" r="3.2" fill="#191917" stroke="#f2f0ea" stroke-width="2"/>'
+        + '</g>');
+
+      // Transparent hit area covering the full plot.
+      svg.push('<rect id="oc-pace-hit" x="' + padL + '" y="' + padT + '" width="' + plotW
+        + '" height="' + plotH + '" fill="transparent" style="cursor:crosshair"/>');
+      svg.push('</svg>');
+      if (host) host.innerHTML = svg.join('');
+
+      // Bottom recessed X-axis track.
+      function clampTickX(px) {
+        return Math.round(Math.max(26, Math.min(width - 26, px)));
+      }
+      if (xaxis) {
+        const tickIdx = [0, Math.round(totalDays / 3), Math.round((2 * totalDays) / 3), totalDays];
+        const xparts = [];
+        for (let i = 0; i < tickIdx.length; i++) {
+          const info = _paceDateInfo(pace, tickIdx[i]);
+          const left = clampTickX(xFor(tickIdx[i]));
+          xparts.push('<span class="oc-pace-xtick" style="left:' + left + 'px">' + _escHtml(info.short) + '</span>');
+        }
+        xparts.push('<span id="oc-pace-xtick-active" class="oc-pace-xtick-active opt-hidden" style="left:0px"></span>');
+        xaxis.innerHTML = xparts.join('');
+      }
+
+      const hoverGroup = host ? host.querySelector('#oc-pace-hover') : null;
+      const crossLine = host ? host.querySelector('#oc-pace-cross') : null;
+      const hoverHalo = host ? host.querySelector('#oc-pace-hover-halo') : null;
+      const hoverRing = host ? host.querySelector('#oc-pace-hover-ring') : null;
+      const activeTick = xaxis ? xaxis.querySelector('#oc-pace-xtick-active') : null;
+      const staticTicks = xaxis ? xaxis.querySelectorAll('.oc-pace-xtick') : [];
+
+      function hideHover() {
+        if (hoverGroup) hoverGroup.style.display = 'none';
+        if (tooltip) tooltip.classList.add('opt-hidden');
+        if (activeTick) activeTick.classList.add('opt-hidden');
+        for (let i = 0; i < staticTicks.length; i++) staticTicks[i].style.visibility = '';
+      }
+
+      function showHover(ev) {
+        if (!wrap || !host) return;
+        const rect = wrap.getBoundingClientRect();
+        const localX = ev.clientX - rect.left;
+        let idx = Math.round(((localX - padL) / plotW) * totalDays);
+        if (!isFinite(idx)) idx = 0;
+        idx = Math.max(0, Math.min(totalDays, idx));
+
+        const isFuture = idx > todayIndex;
+        let valueAt = percentUsed;
+        let pt = null;
+        if (!isFuture) {
+          for (let i = 0; i < actual.length; i++) {
+            if (actual[i].idx === idx) { pt = actual[i].pt; break; }
+          }
+          valueAt = pt ? (Number(pt.used_pct) || 0) : (idx === todayIndex ? percentUsed : 0);
+          if (idx === todayIndex) valueAt = percentUsed;
+        } else {
+          const span = Math.max(1, totalDays - todayIndex);
+          const frac = (idx - todayIndex) / span;
+          valueAt = percentUsed + (projected - percentUsed) * frac;
+        }
+        const hx = xFor(idx);
+        const hy = yFor(valueAt);
+
+        const activeStroke = isFuture ? paceColor : '#52c47e';
+        const activeHalo = isFuture
+          ? (projected > 100 ? 'rgba(229,83,51,0.26)' : 'rgba(223,180,87,0.26)')
+          : 'rgba(82,196,126,0.28)';
+        if (crossLine) {
+          crossLine.setAttribute('x1', hx.toFixed(1));
+          crossLine.setAttribute('x2', hx.toFixed(1));
+        }
+        if (hoverHalo) {
+          hoverHalo.setAttribute('cx', hx.toFixed(1));
+          hoverHalo.setAttribute('cy', hy.toFixed(1));
+          hoverHalo.setAttribute('fill', activeHalo);
+        }
+        if (hoverRing) {
+          hoverRing.setAttribute('cx', hx.toFixed(1));
+          hoverRing.setAttribute('cy', hy.toFixed(1));
+          hoverRing.setAttribute('stroke', activeStroke);
+        }
+        if (hoverGroup) hoverGroup.style.display = '';
+
+        const info = _paceDateInfo(pace, idx);
+        if (tooltip) {
+          let html;
+          if (!isFuture) {
+            const dayPct = pt ? (Number(pt.day_pct) || 0) : 0;
+            const reqs = pt ? (Number(pt.requests) || 0) : 0;
+            html = '<div class="oc-pace-tt-head">' + _escHtml(info.full) + '</div>'
+              + '<div class="oc-pace-tr oc-pace-tr-main oc-pace-tr-used"><span class="oc-pace-tr-k">Used</span><span class="oc-pace-tr-v">' + _escHtml(_paceNum(valueAt)) + '%</span></div>'
+              + '<div class="oc-pace-tr oc-pace-tr-sub"><span class="oc-pace-tr-k">That day</span><span class="oc-pace-tr-v">+' + _escHtml(_paceNum(dayPct)) + '%</span></div>';
+            if (pace.has_local_daily || reqs > 0) {
+              html += '<div class="oc-pace-tr oc-pace-tr-sub"><span class="oc-pace-tr-k">Requests</span><span class="oc-pace-tr-v">' + fmt(reqs) + '</span></div>';
+            } else {
+              html += '<div class="oc-pace-tr oc-pace-tr-sub"><span class="oc-pace-tr-k">Local logs</span><span class="oc-pace-tr-v oc-pace-tr-dim">None yet</span></div>';
+            }
+          } else {
+            const remaining = 100 - valueAt;
+            const paceAccentCls = projected > 100 ? 'oc-pace-tr-over' : 'oc-pace-tr-pace';
+            html = '<div class="oc-pace-tt-head">' + _escHtml(info.full) + ' &middot; Pace</div>'
+              + '<div class="oc-pace-tr oc-pace-tr-main ' + paceAccentCls + '"><span class="oc-pace-tr-k">On pace</span><span class="oc-pace-tr-v">' + _escHtml(_paceNum(valueAt)) + '%</span></div>';
+            if (valueAt > 100) {
+              html += '<div class="oc-pace-tr oc-pace-tr-sub"><span class="oc-pace-tr-k">Over limit</span><span class="oc-pace-tr-v oc-pace-over">+' + _escHtml(_paceNum(valueAt - 100)) + '%</span></div>';
+            } else {
+              html += '<div class="oc-pace-tr oc-pace-tr-sub"><span class="oc-pace-tr-k">Remaining</span><span class="oc-pace-tr-v">' + _escHtml(_paceNum(Math.max(0, remaining))) + '%</span></div>';
+            }
+          }
+          tooltip.innerHTML = html;
+          tooltip.classList.remove('opt-hidden');
+          const ttW = tooltip.offsetWidth || 150;
+          const ttH = tooltip.offsetHeight || 84;
+          let left = hx + 12;
+          if (left + ttW > width - 4) left = hx - ttW - 12;
+          if (left < 4) left = 4;
+          let top = hy - ttH - 12;
+          if (top < 2) top = hy + 14;
+          if (top + ttH > height - 2) top = Math.max(2, height - ttH - 2);
+          tooltip.style.left = Math.round(left) + 'px';
+          tooltip.style.top = Math.round(top) + 'px';
+        }
+
+        if (activeTick && xaxis) {
+          const tickLeft = clampTickX(hx);
+          activeTick.innerText = info.short;
+          activeTick.style.left = tickLeft + 'px';
+          activeTick.classList.remove('opt-hidden');
+          for (let i = 0; i < staticTicks.length; i++) {
+            const tx = parseFloat(staticTicks[i].style.left) || 0;
+            staticTicks[i].style.visibility = Math.abs(tx - tickLeft) < 46 ? 'hidden' : '';
+          }
+        }
+      }
+
+      if (host) {
+        host.onmousemove = showHover;
+        host.onmouseleave = hideHover;
+      }
+      hideHover();
+    }
+
+    window.addEventListener('resize', function () {
+      if (_paceResizeTimer) clearTimeout(_paceResizeTimer);
+      _paceResizeTimer = setTimeout(function () {
+        _paceResizeTimer = null;
+        if (_lastOpenCodePaceData) renderOpenCodeMonthlyPaceChart(_lastOpenCodePaceData);
+      }, 120);
+    });
 
     async function refreshOpenCodeUsage() {
       const icon = document.getElementById('oc-usage-refresh-icon');
@@ -3722,6 +4090,7 @@ async function loadAnalytics() {
             if (document.hidden) return;
             if (currentTab === 'analytics') loadAnalytics();
             else if (currentTab === 'sessions') loadFleetSessions();
+            else if (currentTab === 'accounts') fetchStatus(false);
           });
           es.onerror = () => {
             setSseState(false);

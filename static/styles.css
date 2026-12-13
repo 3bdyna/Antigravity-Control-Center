@@ -1355,6 +1355,213 @@ span svg + span,
   white-space: nowrap;
 }
 
+/* ==========================================================================
+   Monthly Usage & Pace Chart (OpenCode Go card)
+   Pure SVG, Chromium 83 / QtWebEngine 5.15 safe: no :where(), no flex gap.
+   ========================================================================== */
+.oc-pace-section {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+  min-width: 0;
+}
+.oc-pace-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  min-width: 0;
+}
+.oc-pace-head-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.oc-pace-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.oc-pace-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.35;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.oc-pace-over {
+  color: var(--accent) !important;
+}
+.oc-pace-head-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  min-width: 0;
+  margin-left: 12px;
+  margin-top: 2px;
+}
+.oc-pace-legend {
+  display: inline-flex;
+  align-items: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  margin-right: 10px;
+}
+.oc-pace-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  margin-right: 4px;
+  flex-shrink: 0;
+}
+.oc-pace-dot-used {
+  background-color: var(--sage-text);
+}
+.oc-pace-dot-pace {
+  background-color: #dfb457;
+  margin-left: 10px;
+}
+.oc-pace-legend-txt {
+  white-space: nowrap;
+}
+.oc-pace-chart-wrap {
+  position: relative;
+  width: 100%;
+  height: 148px;
+  margin-top: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.oc-pace-svg-host {
+  width: 100%;
+  height: 148px;
+}
+.oc-pace-svg {
+  display: block;
+}
+.oc-pace-grid {
+  stroke: #262523;
+  stroke-width: 1;
+}
+.oc-pace-today-line {
+  stroke: #383632;
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+.oc-pace-cross {
+  stroke: #57544d;
+  stroke-width: 1;
+}
+.oc-pace-ylabel {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  fill: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.oc-pace-endlabel {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.oc-pace-tooltip {
+  position: absolute;
+  z-index: 4;
+  pointer-events: none;
+  min-width: 142px;
+  padding: 7px 9px;
+  background-color: var(--bg-tooltip);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+.oc-pace-tt-head {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+.oc-pace-tr {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.oc-pace-tr-k {
+  margin-right: 14px;
+}
+.oc-pace-tr-v {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+.oc-pace-tr-main .oc-pace-tr-k,
+.oc-pace-tr-main .oc-pace-tr-v {
+  font-weight: 700;
+}
+.oc-pace-tr-used {
+  border-left: 2px solid var(--sage-text);
+  padding-left: 6px;
+}
+.oc-pace-tr-pace {
+  border-left: 2px solid #dfb457;
+  padding-left: 6px;
+}
+.oc-pace-tr-over {
+  border-left: 2px solid var(--accent);
+  padding-left: 6px;
+}
+.oc-pace-tr-sub {
+  padding-left: 8px;
+}
+.oc-pace-tr-dim {
+  color: var(--text-muted) !important;
+  font-weight: 400 !important;
+}
+.oc-pace-xaxis {
+  position: relative;
+  width: 100%;
+  height: 22px;
+  margin-top: 6px;
+  background: var(--bg-well);
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.oc-pace-xtick,
+.oc-pace-xtick-active {
+  position: absolute;
+  top: 0;
+  height: 20px;
+  line-height: 20px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  -webkit-transform: translateX(-50%);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.oc-pace-xtick {
+  color: var(--text-muted);
+}
+.oc-pace-xtick-active {
+  color: var(--text-primary);
+  font-weight: 700;
+  z-index: 2;
+}
+
 /* Respect Reduced Motion */
 @media (prefers-reduced-motion: reduce) {
   *,

@@ -6,7 +6,7 @@
   <link rel="icon" type="image/png" href="/static/app_icon.png">
   <style>html,body{background:#111110;color:#f2f0ea;margin:0;}</style>
   <link rel="stylesheet" href="/static/tailwind.css">
-  <link rel="stylesheet" href="/static/styles.css?v=10">
+  <link rel="stylesheet" href="/static/styles.css?v=11">
 </head>
 <body class="bg-canvas swiss-text-primary min-h-screen flex flex-col antialiased">
 
@@ -206,11 +206,33 @@
               <!-- Dynamically rendered 5-hour / weekly / monthly quota windows -->
             </div>
 
+            <!-- Monthly Usage & Pace Chart (hidden unless monthly pace data is present) -->
+            <div id="oc-acc-pace-section" class="opt-hidden oc-pace-section">
+              <div class="oc-pace-head">
+                <div class="oc-pace-head-main">
+                  <span id="oc-pace-title" class="oc-pace-title">Monthly &mdash;% used</span>
+                  <span id="oc-pace-sub" class="oc-pace-sub">Go usage</span>
+                </div>
+                <div class="oc-pace-head-actions">
+                  <span class="oc-pace-legend" aria-hidden="true">
+                    <span class="oc-pace-dot oc-pace-dot-used"></span><span class="oc-pace-legend-txt">Used</span>
+                    <span class="oc-pace-dot oc-pace-dot-pace"></span><span class="oc-pace-legend-txt">Pace</span>
+                  </span>
+                  <button type="button" onclick="openOpenCodeAnalytics()" class="swiss-btn h-6 px-2 text-[10.5px] shrink-0">My usage &rsaquo;</button>
+                </div>
+              </div>
+              <div id="oc-pace-chart-wrap" class="oc-pace-chart-wrap">
+                <div id="oc-pace-svg-host" class="oc-pace-svg-host"></div>
+                <div id="oc-pace-tooltip" class="oc-pace-tooltip opt-hidden"></div>
+              </div>
+              <div id="oc-pace-xaxis" class="oc-pace-xaxis"></div>
+            </div>
+
             <div class="border-t border-hairline pt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
               <span id="oc-acc-top-model" class="swiss-text-secondary truncate"></span>
               <div class="flex items-center gap-2">
                 <span id="oc-acc-local-summary" class="swiss-text-muted"></span>
-                <button type="button" onclick="switchTab('analytics')" class="swiss-btn h-6 px-2 text-[10.5px] shrink-0">Analytics &rarr;</button>
+                <button type="button" onclick="openOpenCodeAnalytics()" class="swiss-btn h-6 px-2 text-[10.5px] shrink-0">Analytics &rarr;</button>
               </div>
             </div>
           </div>
@@ -1118,6 +1140,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=17"></script>
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>

@@ -8,6 +8,7 @@ tracker.
 
 Pure Python standard library only.  The user's database is never written to.
 """
+import calendar
 import json
 import math
 import os
@@ -2512,6 +2513,219 @@ def _format_usage_window(win, kind, now_dt=None):
     }
 
 
+def _subtract_one_month(dt):
+    """Subtract one calendar month, clamping the day to the target month."""
+    month = dt.month - 1
+    year = dt.year
+    if month < 1:
+        month = 12
+        year -= 1
+    last_day = calendar.monthrange(year, month)[1]
+    day = min(dt.day, last_day)
+    return dt.replace(year=year, month=month, day=day)
+
+
+def _build_monthly_pace(monthly_window, db_path=None, models_path=None, now_dt=None):
+    """Build a monthly usage/pace series aligned to the live billing cycle.
+
+    The cumulative curve is anchored to the live ``percent_used`` reported by
+    the OpenCode Go usage endpoint; local per-day turns from ``opencode.db``
+    only decide *how* that total is distributed across the cycle.  The database
+    is opened strictly read-only and any failure degrades to a baseline series.
+    """
+    if not isinstance(monthly_window, dict) or not monthly_window.get("resets_at"):
+        return None
+    cycle_end = _parse_reset_datetime(monthly_window.get("resets_at"))
+    if cycle_end is None:
+        return None
+
+    now_dt = now_dt or datetime.now(timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+
+    cycle_start = _subtract_one_month(cycle_end)
+    if cycle_start >= cycle_end:
+        cycle_start = cycle_end - timedelta(days=30)
+
+    local_tz = now_dt.astimezone().tzinfo
+    start_local = cycle_start.astimezone(local_tz)
+    end_local = cycle_end.astimezone(local_tz)
+    now_local = now_dt.astimezone(local_tz)
+    start_date = start_local.date()
+    end_date = end_local.date()
+    today_date = min(max(now_local.date(), start_date), end_date)
+
+    total_days = max(1, (end_date - start_date).days)
+    total_sec = max(1.0, (cycle_end - cycle_start).total_seconds())
+    elapsed_sec = max(0.0, min(total_sec, (now_dt - cycle_start).total_seconds()))
+
+    percent_used = round(
+        max(0.0, _to_float(monthly_window.get("percent_used"), 0.0)), 1
+    )
+    if percent_used <= 0.0:
+        projected_pct = 0.0
+    else:
+        effective_elapsed = max(elapsed_sec, 86400.0)
+        projected_pct = round(
+            min(999.0, percent_used * (total_sec / effective_elapsed)), 1
+        )
+
+    elapsed_days = round(elapsed_sec / 86400.0, 2)
+    days_remaining = max(0, (end_date - today_date).days)
+
+    # ---- Local per-day breakdown (strictly read-only) ---------------------
+    day_buckets = {}
+    weight_source = "none"
+    total_weight = 0.0
+    try:
+        cycle_start_ms = int(cycle_start.timestamp() * 1000)
+        now_ms = int(now_dt.timestamp() * 1000)
+        db_path = db_path or get_opencode_db_path()
+        models_path = models_path or get_opencode_models_cache_path()
+        models = _load_models(models_path)
+        with _LOCK:
+            state = _ensure_cache(db_path)
+            turns = _all_turns(state)
+        pricing_cache = {}
+        for turn in turns:
+            if turn.get("provider") != "opencode-go":
+                continue
+            created_ms = _to_int(turn.get("created_ms"), 0)
+            if created_ms < cycle_start_ms or created_ms > now_ms:
+                continue
+            try:
+                bucket_date = datetime.fromtimestamp(
+                    created_ms / 1000.0, tz=timezone.utc
+                ).astimezone(local_tz).date()
+            except (OverflowError, OSError, ValueError):
+                continue
+            if bucket_date < start_date or bucket_date > today_date:
+                continue
+            key = (turn.get("provider") or "", turn.get("model") or "")
+            pricing = pricing_cache.get(key)
+            if pricing is None:
+                pricing = _model_pricing(key[0], key[1], models)
+                pricing_cache[key] = pricing
+            api_usd, _saved = _turn_cost_equiv(turn, pricing)
+            bucket = day_buckets.setdefault(
+                bucket_date,
+                {"requests": 0, "cost_usd": 0.0, "gross_tokens": 0, "total_tokens": 0},
+            )
+            bucket["requests"] += 1
+            bucket["cost_usd"] += max(0.0, _to_float(api_usd, 0.0))
+            bucket["gross_tokens"] += _to_int(turn.get("gross_tokens"), 0)
+            bucket["total_tokens"] += _to_int(turn.get("total_tokens"), 0)
+    except Exception:
+        day_buckets = {}
+
+    sum_cost = sum(b["cost_usd"] for b in day_buckets.values())
+    sum_gross = sum(b["gross_tokens"] for b in day_buckets.values())
+    sum_tokens = sum(b["total_tokens"] for b in day_buckets.values())
+    sum_requests = sum(b["requests"] for b in day_buckets.values())
+    if sum_cost > 0:
+        weight_source = "cost"
+    elif sum_gross > 0:
+        weight_source = "gross_tokens"
+    elif sum_tokens > 0:
+        weight_source = "tokens"
+    elif sum_requests > 0:
+        weight_source = "requests"
+    else:
+        weight_source = "none"
+
+    def _day_weight(bucket):
+        if weight_source == "cost":
+            return max(0.0, bucket["cost_usd"])
+        if weight_source == "gross_tokens":
+            return float(bucket["gross_tokens"])
+        if weight_source == "tokens":
+            return float(bucket["total_tokens"])
+        if weight_source == "requests":
+            return float(bucket["requests"])
+        return 0.0
+
+    if weight_source != "none":
+        total_weight = sum(_day_weight(b) for b in day_buckets.values())
+
+    points = []
+    today_index = max(0, (today_date - start_date).days)
+
+    def _point(day, index, bucket, used_pct, day_pct):
+        bucket = bucket or {}
+        gross = _to_int(bucket.get("gross_tokens"), 0)
+        return {
+            "date": day.isoformat(),
+            "day_index": index,
+            "short_label": f"{day.strftime('%b').upper()} {day.day}",
+            "full_label": f"{day.strftime('%a, %b')} {day.day}",
+            "requests": _to_int(bucket.get("requests"), 0),
+            "tokens": gross if gross > 0 else _to_int(bucket.get("total_tokens"), 0),
+            "day_pct": float(day_pct),
+            "used_pct": float(used_pct),
+        }
+
+    has_local_daily = False
+    if total_weight > 0 and percent_used > 0:
+        # Distribute the live percentage across days using the local weights,
+        # while guaranteeing the daily deltas sum exactly to ``percent_used``.
+        has_local_daily = True
+        cum_raw = 0.0
+        prev_used = 0.0
+        for index in range(today_index + 1):
+            day = start_date + timedelta(days=index)
+            bucket = day_buckets.get(day)
+            weight = _day_weight(bucket) if bucket else 0.0
+            cum_raw += percent_used * (weight / total_weight)
+            used_pct = percent_used if index == today_index else round(cum_raw, 1)
+            day_pct = round(max(0.0, used_pct - prev_used), 1)
+            prev_used = used_pct
+            points.append(_point(day, index, bucket, used_pct, day_pct))
+    elif percent_used > 0:
+        # No local turns in this cycle yet: show a straight baseline ramp.
+        has_local_daily = False
+        prev_used = 0.0
+        for index in range(today_index + 1):
+            day = start_date + timedelta(days=index)
+            bucket = day_buckets.get(day)
+            if today_index <= 0:
+                used_pct = percent_used
+            else:
+                used_pct = percent_used if index == today_index else round(
+                    percent_used * (index / today_index), 1
+                )
+            day_pct = round(max(0.0, used_pct - prev_used), 1)
+            prev_used = used_pct
+            points.append(_point(day, index, bucket, used_pct, day_pct))
+    else:
+        has_local_daily = bool(total_weight > 0)
+        for index in range(today_index + 1):
+            day = start_date + timedelta(days=index)
+            points.append(_point(day, index, day_buckets.get(day), 0.0, 0.0))
+
+    total_requests = sum(_to_int(p.get("requests"), 0) for p in points)
+
+    return {
+        "percent_used": percent_used,
+        "projected_pct": projected_pct,
+        "cycle_start": cycle_start.isoformat(),
+        "cycle_end": cycle_end.isoformat(),
+        "cycle_start_date": start_date.isoformat(),
+        "cycle_end_date": end_date.isoformat(),
+        "today_date": today_date.isoformat(),
+        "cycle_start_label": f"{start_date.strftime('%b').upper()} {start_date.day}",
+        "cycle_end_label": f"{end_date.strftime('%b').upper()} {end_date.day}",
+        "renews_label": f"{end_local.strftime('%b')} {end_local.day}, {end_local.year}",
+        "total_days": total_days,
+        "elapsed_days": elapsed_days,
+        "today_index": today_index,
+        "days_remaining": days_remaining,
+        "total_requests": total_requests,
+        "has_local_daily": has_local_daily,
+        "weight_source": weight_source,
+        "points": points,
+    }
+
+
 def _build_local_go_summary(db_path=None, models_path=None):
     """Condense this month's local OpenCode Go analytics into a small dict."""
     summary = {}
@@ -2579,6 +2793,7 @@ def _go_usage_base_payload(credential, local, console_url, **overrides):
         "org_name": credential.get("org_name") or "",
         "console_url": console_url,
         "windows": {},
+        "monthly_pace": None,
         "local": local,
         "stale": False,
         "loading": False,
@@ -2637,6 +2852,17 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
             _GO_USAGE_CACHE_AT[cache_key] = now_ts
         return payload
 
+    def _attach_pace(payload):
+        """Refresh the monthly pace series from local turns (read-only)."""
+        windows = payload.get("windows") if isinstance(payload, dict) else None
+        if isinstance(windows, dict) and windows.get("monthly"):
+            payload["monthly_pace"] = _build_monthly_pace(
+                windows.get("monthly"), db_path=db_path, models_path=models_path
+            )
+        else:
+            payload["monthly_pace"] = None
+        return payload
+
     def _safe_error(exc):
         text = str(exc)
         return text.replace(token, "[redacted]") if token else text
@@ -2645,6 +2871,7 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
     if not force_refresh and cached is not None and cache_age < _GO_USAGE_TTL_SEC:
         result = dict(cached)
         result["local"] = local
+        result = _attach_pace(result)
         with _GO_USAGE_LOCK:
             _GO_USAGE_CACHE[cache_key] = result
         return result
@@ -2656,7 +2883,7 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
             if cache_age >= _GO_USAGE_TTL_SEC:
                 result["stale"] = True
                 result["needs_refresh"] = bool(token) and not result.get("auth_error")
-            return result
+            return _attach_pace(result)
         return _go_usage_base_payload(
             credential,
             local,
@@ -2689,35 +2916,35 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             windows = dict(cached.get("windows") or {}) if cached else {}
-            return _remember(_go_usage_base_payload(
+            return _remember(_attach_pace(_go_usage_base_payload(
                 credential,
                 local,
                 console_url,
                 windows=windows,
                 auth_error="OpenCode Go session expired \u2014 sign in via OpenCode",
                 fetched_at=_local_iso(now_ts),
-            ))
+            )))
         error_text = _safe_error(exc)
         windows = dict(cached.get("windows") or {}) if cached else {}
-        return _remember(_go_usage_base_payload(
+        return _remember(_attach_pace(_go_usage_base_payload(
             credential,
             local,
             console_url,
             windows=windows,
             stale=bool(cached),
             error=error_text,
-        ))
+        )))
     except Exception as exc:  # network, TLS, JSON, timeout...
         error_text = _safe_error(exc)
         windows = dict(cached.get("windows") or {}) if cached else {}
-        return _remember(_go_usage_base_payload(
+        return _remember(_attach_pace(_go_usage_base_payload(
             credential,
             local,
             console_url,
             windows=windows,
             stale=bool(cached),
             error=error_text,
-        ))
+        )))
 
     usage = data.get("usage") if isinstance(data, dict) else None
     if not isinstance(usage, dict):
@@ -2734,11 +2961,11 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
     if isinstance(monthly, dict):
         windows["monthly"] = _format_usage_window(monthly, "monthly")
 
-    return _remember(_go_usage_base_payload(
+    return _remember(_attach_pace(_go_usage_base_payload(
         credential,
         local,
         console_url,
         windows=windows,
         fetched_at=_local_iso(now_ts),
-    ))
+    )))
 
