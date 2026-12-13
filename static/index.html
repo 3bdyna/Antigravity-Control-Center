@@ -181,11 +181,11 @@
             <div class="safety-mode-head">
               <span class="safety-mode-title-wrap">
                 <span class="safety-mode-dot" aria-hidden="true"></span>
-                <span class="safety-mode-title">Auto Active (5m)</span>
+                <span class="safety-mode-title">Live Active (CLI)</span>
               </span>
               <span class="safety-mode-tag safety-tag-auto">Risk ~3.5/10</span>
             </div>
-            <div class="safety-mode-desc">Polls active account every 5m while open. Never polls inactive accounts.</div>
+            <div class="safety-mode-desc">Live ~45s + post-turn refresh via official agy CLI. Never polls inactive accounts.</div>
           </button>
         </div>
 
@@ -1060,7 +1060,7 @@
             <select id="settings-quota-mode" onchange="updateQuotaPollingMode(this.value)" class="swiss-select w-full h-7 text-xs">
               <option value="off">Local-Only Safe Mode (0 Google API · ~0.5/10 risk)</option>
               <option value="manual_active" selected>Manual Active Only (Recommended · ~2.5/10 risk)</option>
-              <option value="active_auto_5m">Auto Active 5m while open (~3.5/10 risk)</option>
+              <option value="active_auto_5m">Live Active (~45s + post-turn via official agy CLI)</option>
             </select>
             <div class="text-[10px] swiss-text-muted font-mono leading-relaxed">
               Local-Only makes zero Google requests. Manual checks refresh the active account only when you ask.

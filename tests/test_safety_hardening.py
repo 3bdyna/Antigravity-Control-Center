@@ -502,6 +502,131 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
         ):
             self.assertIn(marker, page1, f"Page 1 (#page-accounts) must expose {marker}")
 
+    def test_fetch_email_from_blob_supports_id_token_email(self):
+        blob = json.dumps({
+            "token": {"access_token": "ya29.opaque-token"},
+            "auth_method": "consumer",
+            "id_token_email": "modern@example.com",
+        }).encode("utf-8")
+        self.assertEqual(switcher.fetch_email_from_blob(blob), "modern@example.com")
+
+    def test_official_agy_cli_usage_parsing_and_account_mismatch_guard(self):
+        sample_json = json.dumps({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.6712, "reset_time": "2026-12-20T01:13:00Z"},
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.1045, "reset_time": "2026-12-13T17:54:00Z"},
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1.0},
+                                {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0},
+                            ],
+                        },
+                    ]
+                },
+            },
+        })
+
+        def fake_run_match(cmd, **kwargs):
+            if "login" in cmd:
+                return mock.Mock(returncode=0, stdout="Signed in as active@example.com (Google OAuth).\n", stderr="")
+            return mock.Mock(returncode=0, stdout=sample_json, stderr="")
+
+        with mock.patch.object(switcher, "find_agy_exe", return_value=r"C:\agy\agy.exe"), \
+             mock.patch.object(switcher.subprocess, "run", side_effect=fake_run_match):
+            parsed = switcher.fetch_quota_via_agy_cli(expected_email="active@example.com")
+
+        self.assertEqual(parsed["source"], "agy_cli")
+        self.assertEqual(parsed["gemini"]["5h"]["remaining"], 10.45)
+        self.assertEqual(parsed["gemini"]["weekly"]["remaining"], 67.12)
+        self.assertEqual(parsed["claude"]["5h"]["remaining"], 100.0)
+
+        # Account mismatch MUST be rejected so quota is never attributed to the wrong profile.
+        with mock.patch.object(switcher, "find_agy_exe", return_value=r"C:\agy\agy.exe"), \
+             mock.patch.object(switcher.subprocess, "run", side_effect=fake_run_match):
+            mismatch = switcher.fetch_quota_via_agy_cli(expected_email="other@example.com")
+
+        self.assertIn("error", mismatch)
+        self.assertEqual(mismatch.get("cli_email"), "active@example.com")
+
+    def test_failed_refresh_records_error_without_overwriting_disk_cache(self):
+        email = "stale@example.com"
+        prev_cache = switcher._QUOTA_CACHE.get(email)
+        prev_err = switcher._QUOTA_ERRORS.get(email)
+        try:
+            switcher._QUOTA_CACHE[email] = {
+                "gemini": {"5h": {"remaining": 74.0}},
+                "cached_at": 1700000000.0,
+            }
+            switcher._QUOTA_ERRORS.pop(email, None)
+            with mock.patch.object(switcher, "get_account_dir", return_value=r"C:\fake\stale"), \
+                 mock.patch.object(switcher, "fetch_quota_summary", return_value={"error": "Session token expired"}), \
+                 mock.patch.object(switcher, "save_quota_disk_cache") as m_save:
+                res = switcher.fetch_active_quota(email, force_refresh=True)
+
+            self.assertIn("expired", res[email]["error"].lower())
+            m_save.assert_not_called()
+            cached = switcher.get_cached_quotas([email], include_meta=False)
+            self.assertEqual(cached[email]["gemini"]["5h"]["remaining"], 74.0)
+            self.assertIn("expired", cached[email].get("refresh_error", "").lower())
+        finally:
+            if prev_cache is None:
+                switcher._QUOTA_CACHE.pop(email, None)
+            else:
+                switcher._QUOTA_CACHE[email] = prev_cache
+            if prev_err is None:
+                switcher._QUOTA_ERRORS.pop(email, None)
+            else:
+                switcher._QUOTA_ERRORS[email] = prev_err
+
+    def test_live_active_daemon_refresh_triggers_when_hud_visible_and_respects_safe_modes(self):
+        with mock.patch.object(app, "_SETTINGS_CACHE", {"quota_polling_mode": "off", "enable_floating_hud": True}), \
+             mock.patch.object(app, "get_active_email") as m_email:
+            self.assertFalse(app._maybe_trigger_active_quota_refresh(reason="tick"))
+            m_email.assert_not_called()
+
+        with mock.patch.object(app, "_SETTINGS_CACHE", {"quota_polling_mode": "manual_active", "enable_floating_hud": True}), \
+             mock.patch.object(app, "get_active_email") as m_email:
+            self.assertFalse(app._maybe_trigger_active_quota_refresh(reason="tick"))
+            m_email.assert_not_called()
+
+        started = []
+
+        class DummyThread:
+            def __init__(self, target=None, daemon=None, name=None):
+                self._target = target
+
+            def start(self):
+                started.append(self._target)
+
+        email = "hud_live@example.com"
+        app._LAST_ACTIVE_QUOTA_ATTEMPT.pop(email, None)
+        switcher._QUOTA_CACHE_TIME[email] = time.time() - 120.0
+        try:
+            with mock.patch.object(app, "_SETTINGS_CACHE", {"quota_polling_mode": "active_auto_5m", "enable_floating_hud": True}), \
+                 mock.patch.object(app, "_UI_SSE_CLIENTS", set()), \
+                 mock.patch.object(app, "_HUD_VISIBLE_FLAG", True), \
+                 mock.patch.object(app, "_IS_REFRESHING_BG", False), \
+                 mock.patch.object(app, "get_active_email", return_value=email), \
+                 mock.patch.object(app, "is_ai_generating", return_value=False), \
+                 mock.patch.object(app.threading, "Thread", DummyThread):
+                triggered = app._maybe_trigger_active_quota_refresh(reason="tick")
+            self.assertTrue(triggered)
+            self.assertEqual(len(started), 1)
+        finally:
+            app._IS_REFRESHING_BG = False
+            app._LAST_ACTIVE_QUOTA_ATTEMPT.pop(email, None)
+            switcher._QUOTA_CACHE_TIME.pop(email, None)
+
 
 if __name__ == "__main__":
     unittest.main()

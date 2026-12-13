@@ -54,7 +54,10 @@ from switcher import (
     _QUOTA_CACHE_TIME,
     CACHE_TTL,
     ACTIVE_CACHE_TTL,
+    ACTIVE_IDLE_TTL,
+    ACTIVE_POST_TURN_MIN_INTERVAL,
     RAPID_SWITCH_WINDOW_SEC,
+    find_agy_exe,
     save_quota_disk_cache,
     get_saved_accounts,
     get_active_email,
@@ -542,7 +545,80 @@ def log_msg(msg):
         pass
 
 _IS_REFRESHING_BG = False
+_BG_REFRESH_LOCK = threading.Lock()
+_LAST_ACTIVE_QUOTA_ATTEMPT = {}  # email -> unix timestamp of last background attempt
+_HUD_VISIBLE_FLAG = False
 _OC_USAGE_REFRESHING = False
+
+
+def _maybe_trigger_active_quota_refresh(reason="poll", min_interval=None, force=False, active_email=None):
+    """
+    Opt-in live active-account-only background quota refresh (serialized, zero fan-out).
+
+    Only runs when `quota_polling_mode == "active_auto_5m"`. Uses the official `agy usage --json`
+    CLI via `fetch_active_quota` (falling back to live-token read if `agy` is absent):
+      - Active / HUD visible / UI open: every ~45s (`ACTIVE_CACHE_TTL`)
+      - Post-turn (after new AI transcript events): as fast as every ~20s (`ACTIVE_POST_TURN_MIN_INTERVAL`)
+      - Idle (UI closed & HUD hidden): backs off to 5m (`ACTIVE_IDLE_TTL`)
+      - Failed attempts back off for at least 60s so errors never spin.
+    """
+    global _IS_REFRESHING_BG
+    mode = get_setting("quota_polling_mode", "manual_active")
+    if mode != "active_auto_5m":
+        return False
+
+    active = active_email
+    if not isinstance(active, str) or not active:
+        active = get_active_email(allow_cred_read=True)
+    if not active or active == "default":
+        return False
+
+    now = time.time()
+    ui_open = bool(_UI_SSE_CLIENTS)
+    hud_visible = bool(_HUD_VISIBLE_FLAG) and bool(get_setting("enable_floating_hud", True))
+    ide_busy = False
+    if reason != "status":
+        try:
+            ide_busy = bool(is_ai_generating())
+        except Exception:
+            ide_busy = False
+
+    if min_interval is not None:
+        effective_ttl = float(min_interval)
+    elif ui_open or hud_visible or ide_busy:
+        effective_ttl = ACTIVE_CACHE_TTL
+    else:
+        effective_ttl = ACTIVE_IDLE_TTL
+
+    with _BG_REFRESH_LOCK:
+        if _IS_REFRESHING_BG:
+            return False
+        with _QUOTA_LOCK:
+            cached_at = float(_QUOTA_CACHE_TIME.get(active, 0.0) or 0.0)
+        last_attempt = float(_LAST_ACTIVE_QUOTA_ATTEMPT.get(active, 0.0) or 0.0)
+        if not force:
+            if (now - cached_at) < effective_ttl:
+                return False
+            # Back off retries if the previous attempt failed recently.
+            if last_attempt > cached_at and (now - last_attempt) < max(effective_ttl, 60.0):
+                return False
+        _IS_REFRESHING_BG = True
+        _LAST_ACTIVE_QUOTA_ATTEMPT[active] = now
+
+    def _bg_active_refresh(bg_active=active, bg_force=bool(force or reason in ("post_turn", "switch"))):
+        global _IS_REFRESHING_BG
+        try:
+            fetch_active_quota(bg_active, force_refresh=bg_force)
+            LocalApiHandler.cached_status = None
+            broadcast_status_event()
+        except Exception as e:
+            log_msg(f"[Quota] Active-account refresh ({reason}) failed: {e}")
+        finally:
+            with _BG_REFRESH_LOCK:
+                _IS_REFRESHING_BG = False
+
+    threading.Thread(target=_bg_active_refresh, daemon=True, name="ActiveQuotaRefresh").start()
+    return True
 
 class LocalApiHandler(http.server.BaseHTTPRequestHandler):
     cached_status = None
@@ -780,15 +856,21 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
 
             force = qs.get("force", ["1"])[0] == "1"
             target_email = (qs.get("email", [""])[0] or "").strip()
+            refresh_err = ""
             if target_email:
                 if target_email not in get_saved_accounts(allow_cred_read=True):
                     self.send_json({"ok": False, "error": "Account not found"}, status_code=404)
                     return
-                fetch_single_account_quota(target_email, force_refresh=force)
+                single_res = fetch_single_account_quota(target_email, force_refresh=force)
+                if isinstance(single_res, dict) and single_res.get("error"):
+                    refresh_err = str(single_res["error"])
             else:
                 active = get_active_email(allow_cred_read=True)
                 if active and active != "default":
-                    fetch_active_quota(active, force_refresh=force)
+                    active_res = fetch_active_quota(active, force_refresh=force)
+                    entry = active_res.get(active) if isinstance(active_res, dict) else None
+                    if isinstance(entry, dict) and entry.get("error"):
+                        refresh_err = str(entry["error"])
 
             accounts = get_saved_accounts(allow_cred_read=True)
             quotas = get_cached_quotas(accounts, include_meta=True)
@@ -804,12 +886,16 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             if _opencode_enabled():
                 oc_go = _opencode_go_usage(force_refresh=True, allow_network=True)
             LocalApiHandler.cached_status = None
-            self.send_json({
-                "ok": True,
+            broadcast_status_event()
+            payload = {
+                "ok": not bool(refresh_err),
                 "quotas": quotas,
                 "statuses": statuses,
                 "opencode_go_usage": oc_go,
-            })
+            }
+            if refresh_err:
+                payload["error"] = refresh_err
+            self.send_json(payload)
             return
 
         # ---- OpenCode / DeepSeek telemetry endpoints (optional module) ----
@@ -1203,6 +1289,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                         TRAY_MENU_UPDATE_CB()
                     except Exception:
                         pass
+                _maybe_trigger_active_quota_refresh(reason="switch", min_interval=0.0, force=True, active_email=email)
             self.send_json(res)
             return
 
@@ -1482,27 +1569,9 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                 quotas[acc] = {}
             quotas[acc]["account_meta"] = user_meta.get(acc, {})
 
-        # Opt-in 5-minute ACTIVE-account-only background refresh (single account, never a fan-out).
-        if (mode == "active_auto_5m"
-                and _UI_SSE_CLIENTS
-                and active
-                and active != "default"
-                and (now - _QUOTA_CACHE_TIME.get(active, 0) > ACTIVE_CACHE_TTL)
-                and not _IS_REFRESHING_BG):
-            _IS_REFRESHING_BG = True
-
-            def _bg_active_refresh(bg_active=active):
-                global _IS_REFRESHING_BG
-                try:
-                    fetch_active_quota(bg_active, force_refresh=False)
-                    LocalApiHandler.cached_status = None
-                    broadcast_status_event()
-                except Exception as e:
-                    log_msg(f"[Quota] Active-account refresh failed: {e}")
-                finally:
-                    _IS_REFRESHING_BG = False
-
-            threading.Thread(target=_bg_active_refresh, daemon=True, name="ActiveQuotaRefresh").start()
+        # Opt-in live ACTIVE-account-only background refresh (single account, never a fan-out).
+        if mode == "active_auto_5m" and active and active != "default":
+            _maybe_trigger_active_quota_refresh(reason="status", active_email=active)
 
         statuses = build_neutral_account_statuses(active, accounts).get("details", {})
 
@@ -2285,20 +2354,31 @@ def _run_daemon_inner():
 
         def _on_token_poll_tick():
             try:
-                if not get_setting("enable_opencode_tracking", True):
-                    return
-                if opencode_tracker is None:
-                    return
-                if opencode_tracker.check_opencode_changed():
-                    LocalApiHandler.cached_status = None
-                    broadcast_event("opencode")
-                    broadcast_status_event()
+                if get_setting("enable_opencode_tracking", True) and opencode_tracker is not None:
+                    if opencode_tracker.check_opencode_changed():
+                        LocalApiHandler.cached_status = None
+                        broadcast_event("opencode")
+                        broadcast_status_event()
+            except Exception:
+                pass
+            try:
+                _maybe_trigger_active_quota_refresh(reason="tick")
+            except Exception:
+                pass
+
+        def _on_new_token_events():
+            broadcast_status_event()
+            try:
+                _maybe_trigger_active_quota_refresh(
+                    reason="post_turn",
+                    min_interval=ACTIVE_POST_TURN_MIN_INTERVAL,
+                )
             except Exception:
                 pass
 
         watcher_kwargs = {
             "interval_sec": 3.0,
-            "on_new_events": broadcast_status_event,
+            "on_new_events": _on_new_token_events,
             "on_poll_tick": _on_token_poll_tick,
         }
         try:
@@ -2750,8 +2830,10 @@ def _run_daemon_inner():
             quota = quotas.get(active) if isinstance(quotas, dict) and active else None
             gem_val = self._pct(quota, "gemini", "5h")
             cla_val = self._pct(quota, "claude", "5h")
-            gem = ("%d%%" % gem_val) if gem_val is not None else "--%"
-            cla = ("%d%%" % cla_val) if cla_val is not None else "--%"
+            stale_err = str(quota.get("refresh_error") or "").strip() if isinstance(quota, dict) else ""
+            stale_suffix = "?" if stale_err else ""
+            gem = ("%d%%%s" % (gem_val, stale_suffix)) if gem_val is not None else "--%"
+            cla = ("%d%%%s" % (cla_val, stale_suffix)) if cla_val is not None else "--%"
             wk_text, wk_val, wk_tip = _format_weekly_cap(quota)
             wk_nums = wk_text[3:] if wk_text.startswith("Wk ") else wk_text
 
@@ -2776,6 +2858,25 @@ def _run_daemon_inner():
             self.adjustSize()
 
             self.apply_visibility()
+            global _HUD_VISIBLE_FLAG
+            _HUD_VISIBLE_FLAG = bool(self.isVisible())
+
+            updated_note = ""
+            if isinstance(quota, dict):
+                cached_at = quota.get("cached_at")
+                try:
+                    age_s = max(0, int(time.time() - float(cached_at))) if cached_at else -1
+                except (TypeError, ValueError):
+                    age_s = -1
+                if age_s >= 0:
+                    if age_s < 60:
+                        updated_note = f"\nUpdated: {age_s}s ago"
+                    elif age_s < 3600:
+                        updated_note = f"\nUpdated: {age_s // 60}m ago"
+                    else:
+                        updated_note = f"\nUpdated: {age_s // 3600}h ago"
+                if stale_err:
+                    updated_note += f"\nStale: {stale_err}"
 
             return (
                 "Antigravity Control Center\n"
@@ -2783,13 +2884,14 @@ def _run_daemon_inner():
                 "Gemini: %s\n"
                 "Claude: %s\n"
                 "%s\n"
-                "Quota mode: %s"
+                "Quota mode: %s%s"
             ) % (
                 ("Local Mode" if mode == "off" else (active or "None")),
                 (gem or "--"),
                 (cla or "--"),
                 wk_text,
                 mode,
+                updated_note,
             )
 
         def apply_visibility(self):
@@ -2884,6 +2986,7 @@ def _run_daemon_inner():
                 LocalApiHandler.cached_status = None
                 broadcast_status_event()
                 update_tray_menu()
+                _maybe_trigger_active_quota_refresh(reason="switch", min_interval=0.0, force=True, active_email=acc_email)
             else:
                 _notify("Switch failed", res.get("error") or "Could not switch accounts.")
         except Exception as e:

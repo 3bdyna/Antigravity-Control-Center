@@ -4,6 +4,7 @@ Handles Windows DPAPI credential management, sequential quota polling with
 circuit breakers, safe account switching, and reset clock calculations.
 """
 import os
+import re
 import sys
 import json
 import copy
@@ -37,8 +38,13 @@ DPAPI_MAGIC = b"AGDPAPI1"
 _QUOTA_LOCK = threading.Lock()
 _QUOTA_CACHE = {}
 _QUOTA_CACHE_TIME = {}
+_QUOTA_ERRORS = {}  # email -> {"error": str, "at": float}
+_AGY_CLI_LOCK = threading.Lock()
+_AGY_EXE_CACHE = {"path": None, "checked_at": 0.0}
 CACHE_TTL = 300.0  # seconds fallback
-ACTIVE_CACHE_TTL = 300.0  # Active account cache TTL (5 mins, quiet RPC budget)
+ACTIVE_CACHE_TTL = 45.0  # Active account live TTL (~45s via official agy CLI)
+ACTIVE_IDLE_TTL = 300.0  # Backoff TTL (5 mins) when idle / unobserved
+ACTIVE_POST_TURN_MIN_INTERVAL = 20.0  # Min gap between instant post-turn refreshes
 _RATE_LIMIT_COOLDOWN = 0.0  # Exponential backoff cooldown timestamp
 _RATE_LIMIT_STREAK = 0  # Consecutive HTTP 429 counter (resets on HTTP 200)
 _FORBIDDEN_COOLDOWN_SEC = 1800.0  # Per-account HTTP 403 cooldown (30 mins)
@@ -161,13 +167,20 @@ def load_quota_disk_cache():
             with open(QUOTA_CACHE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
             quotas = data.get("quotas", {})
-            t = data.get("time", time.time())
             with _QUOTA_LOCK:
                 _QUOTA_CACHE.clear()
                 _QUOTA_CACHE.update(quotas)
                 _QUOTA_CACHE_TIME.clear()
-                for acc in quotas:
-                    _QUOTA_CACHE_TIME[acc] = t
+                for acc, acc_data in quotas.items():
+                    cached_at = 0.0
+                    if isinstance(acc_data, dict):
+                        try:
+                            val = float(acc_data.get("cached_at") or 0.0)
+                            if val > 0:
+                                cached_at = val
+                        except (TypeError, ValueError):
+                            cached_at = 0.0
+                    _QUOTA_CACHE_TIME[acc] = cached_at
         except Exception:
             pass
 
@@ -245,7 +258,12 @@ def delete_windows_credential(target_name=CRED_TARGET):
 def fetch_email_from_blob(blob):
     try:
         data = json.loads(blob.decode("utf-8", errors="ignore"))
-        email = data.get("email") or data.get("user") or data.get("account")
+        email = (
+            data.get("id_token_email")
+            or data.get("email")
+            or data.get("user")
+            or data.get("account")
+        )
         if email:
             return email
         token_info = data.get("token")
@@ -703,6 +721,180 @@ def recompute_cached_reset_deltas(quotas_dict):
     return quotas_dict
 
 
+def find_agy_exe(force_refresh=False):
+    """Locate the official installed Antigravity CLI (`agy.exe`) binary, if present."""
+    now = time.time()
+    if not force_refresh and (now - _AGY_EXE_CACHE["checked_at"]) < 60.0:
+        cached = _AGY_EXE_CACHE["path"]
+        if not cached or os.path.exists(cached):
+            return cached
+
+    found = None
+    candidates = [
+        shutil.which("agy"),
+        shutil.which("agy.exe"),
+        os.path.join(LOCALAPPDATA, "agy", "bin", "agy.exe") if LOCALAPPDATA else "",
+        os.path.join(USERPROFILE, "AppData", "Local", "agy", "bin", "agy.exe") if USERPROFILE else "",
+        os.path.join(LOCALAPPDATA, "Programs", "agy", "agy.exe") if LOCALAPPDATA else "",
+    ]
+    for cand in candidates:
+        if cand and os.path.exists(cand):
+            try:
+                found = str(Path(cand).resolve())
+            except Exception:
+                found = cand
+            break
+
+    _AGY_EXE_CACHE["path"] = found
+    _AGY_EXE_CACHE["checked_at"] = now
+    return found
+
+
+def _parse_agy_usage_json(raw_stdout):
+    """Parse JSON returned by `agy usage --json` into Control Center's quota summary shape."""
+    if not raw_stdout or not isinstance(raw_stdout, str):
+        return None
+    text = raw_stdout.strip()
+    if not text:
+        return None
+    # Tolerate any leading non-JSON lines if the CLI prints notices before the JSON object.
+    brace = text.find("{")
+    if brace > 0:
+        text = text[brace:]
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("status") and str(data.get("status")).upper() != "SUCCESS":
+        return None
+    cmd = data.get("command")
+    cmd_data = cmd.get("data") if isinstance(cmd, dict) else None
+    groups = cmd_data.get("groups") if isinstance(cmd_data, dict) else None
+    if not isinstance(groups, list) or not groups:
+        return None
+
+    summary = {}
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        g_name = str(g.get("name") or g.get("displayName") or "")
+        buckets = {}
+        for b in g.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            w = str(b.get("window") or "").strip().lower()
+            if not w:
+                bid = str(b.get("id") or "").lower()
+                if "weekly" in bid:
+                    w = "weekly"
+                elif "5h" in bid:
+                    w = "5h"
+            if not w:
+                continue
+            raw_frac = b.get("remaining_fraction")
+            if raw_frac is None:
+                raw_frac = b.get("remainingFraction", 1.0)
+            try:
+                rem = float(raw_frac) * 100.0
+            except (TypeError, ValueError):
+                continue
+            rt = str(b.get("reset_time") or b.get("resetTime") or "")
+            delta, local_target = parse_reset_delta(rt)
+            buckets[w] = {
+                "remaining": round(rem, 2),
+                "resetTime": rt,
+                "resetDelta": delta,
+                "resetLocalTime": local_target,
+            }
+        if not buckets:
+            continue
+        g_lower = g_name.lower()
+        if "gemini" in g_lower:
+            summary["gemini"] = buckets
+        elif "claude" in g_lower or "gpt" in g_lower:
+            summary["claude"] = buckets
+
+    return summary if summary else None
+
+
+def _get_agy_cli_signed_in_email(agy_exe, clean_env, creationflags, timeout_sec=8.0):
+    """Return the email reported by `agy login --status`, or None if unavailable."""
+    try:
+        proc = subprocess.run(
+            [agy_exe, "login", "--status"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            env=clean_env,
+            creationflags=creationflags,
+            timeout=timeout_sec,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    m = re.search(r"Signed in as\s+([^\s(]+)", out, re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    return None
+
+
+def fetch_quota_via_agy_cli(expected_email=None, timeout_sec=15.0):
+    """
+    Fetch live quota for the active account using the official unmodified `agy usage --json` CLI.
+
+    Returns:
+      - None when the `agy` CLI binary is not installed (caller may fall back).
+      - {"error": "..."} on account mismatch or CLI execution error.
+      - Parsed quota summary dict (with `source="agy_cli"`) on success.
+    """
+    agy_exe = find_agy_exe()
+    if not agy_exe:
+        return None
+
+    clean_env = build_clean_launch_env()
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+    with _AGY_CLI_LOCK:
+        if expected_email:
+            cli_email = _get_agy_cli_signed_in_email(agy_exe, clean_env, creationflags, timeout_sec=8.0)
+            if cli_email and cli_email.strip().lower() != expected_email.strip().lower():
+                return {
+                    "error": f"Antigravity CLI is signed in as {cli_email}, not {expected_email}",
+                    "cli_email": cli_email,
+                }
+        try:
+            proc = subprocess.run(
+                [agy_exe, "usage", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                env=clean_env,
+                creationflags=creationflags,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            return {"error": "Official agy usage timed out"}
+        except Exception as e:
+            return {"error": f"Official agy usage failed: {e}"}
+
+    if proc.returncode != 0:
+        err_line = (proc.stderr or proc.stdout or "").strip().splitlines()
+        msg = err_line[-1][:140] if err_line else f"exit code {proc.returncode}"
+        return {"error": f"Official agy usage error: {msg}"}
+
+    parsed = _parse_agy_usage_json(proc.stdout)
+    if not parsed:
+        return {"error": "Could not parse official agy usage output"}
+    parsed["source"] = "agy_cli"
+    return parsed
+
+
 def fetch_quota_summary(email, force_refresh=False, allow_live_cred=True):
     """
     Fetches quota for one account with a quiet RPC budget.
@@ -754,15 +946,37 @@ def fetch_quota_summary(email, force_refresh=False, allow_live_cred=True):
         return {"error": "Invalid account identifier"}
     cred_file = os.path.join(acc_dir, "cred.bin")
 
-    # Resolve the access token: live active session first, saved profile credential otherwise.
+    # Resolve active status & try the official unmodified `agy usage --json` CLI first for the
+    # active account: zero OAuth client secret, zero third-party private API calls, and native
+    # token renewal handled by Google's own binary.
     tok_obj = None
     access_token = ""
+    cli_error = ""
+    is_live_active = False
     if allow_live_cred:
         try:
             live_email = get_active_email(allow_cred_read=True)
         except Exception:
             live_email = "default"
         if live_email and str(live_email).strip().lower() == email.strip().lower():
+            is_live_active = True
+            cli_res = fetch_quota_via_agy_cli(expected_email=email)
+            if isinstance(cli_res, dict):
+                if "error" not in cli_res and (cli_res.get("gemini") or cli_res.get("claude")):
+                    _RATE_LIMIT_STREAK = 0
+                    _FORBIDDEN_COOLDOWN.pop(email, None)
+                    with _QUOTA_LOCK:
+                        prev = _QUOTA_CACHE.get(email, {})
+                        if isinstance(prev, dict) and isinstance(prev.get("tier"), dict) and "tier" not in cli_res:
+                            cli_res["tier"] = copy.deepcopy(prev["tier"])
+                        cli_res["cached_at"] = now
+                        _QUOTA_CACHE[email] = copy.deepcopy(cli_res)
+                        _QUOTA_CACHE_TIME[email] = now
+                        _QUOTA_ERRORS.pop(email, None)
+                    return copy.deepcopy(cli_res)
+                if cli_res.get("error"):
+                    cli_error = str(cli_res["error"])
+
             live_tok = _read_live_active_token(email)
             if live_tok and live_tok.get("access_token"):
                 tok_obj = live_tok
@@ -770,12 +984,12 @@ def fetch_quota_summary(email, force_refresh=False, allow_live_cred=True):
 
     if not access_token:
         if not os.path.exists(cred_file):
-            return {"error": "No credential file found"}
+            return {"error": cli_error or "No credential file found"}
         try:
             blob = read_cred_blob(cred_file)
             cred_data = json.loads(blob.decode("utf-8", errors="ignore"))
         except Exception as e:
-            return {"error": f"Failed to load credentials: {e}"}
+            return {"error": cli_error or f"Failed to load credentials: {e}"}
         saved_tok = cred_data.get("token") if isinstance(cred_data, dict) else None
         if isinstance(saved_tok, dict):
             tok_obj = saved_tok
@@ -785,6 +999,8 @@ def fetch_quota_summary(email, force_refresh=False, allow_live_cred=True):
             access_token = saved_tok
 
     if not access_token or _is_token_expired(tok_obj):
+        if is_live_active and cli_error:
+            return {"error": cli_error}
         return {"error": "Session token expired — open Antigravity to refresh"}
 
     ua = get_antigravity_hub_user_agent()
@@ -946,6 +1162,7 @@ def fetch_quota_summary(email, force_refresh=False, allow_live_cred=True):
         with _QUOTA_LOCK:
             _QUOTA_CACHE[email] = copy.deepcopy(summary)
             _QUOTA_CACHE_TIME[email] = now
+            _QUOTA_ERRORS.pop(email, None)
         return copy.deepcopy(summary)
     except Exception as e:
         return {"error": str(e)}
@@ -1042,7 +1259,13 @@ def fetch_active_quota(active_email, force_refresh=False):
 
     res = fetch_quota_summary(email, force_refresh=force_refresh, allow_live_cred=True)
     _attach_account_meta(res, email)
-    save_quota_disk_cache()
+    if isinstance(res, dict) and res.get("error"):
+        with _QUOTA_LOCK:
+            _QUOTA_ERRORS[email] = {"error": str(res["error"]), "at": time.time()}
+    else:
+        with _QUOTA_LOCK:
+            _QUOTA_ERRORS.pop(email, None)
+        save_quota_disk_cache()
     return {email: res}
 
 
@@ -1062,7 +1285,13 @@ def fetch_single_account_quota(email, force_refresh=True):
         target, force_refresh=force_refresh, allow_live_cred=(target == active_email)
     )
     _attach_account_meta(res, target)
-    save_quota_disk_cache()
+    if isinstance(res, dict) and res.get("error"):
+        with _QUOTA_LOCK:
+            _QUOTA_ERRORS[target] = {"error": str(res["error"]), "at": time.time()}
+    else:
+        with _QUOTA_LOCK:
+            _QUOTA_ERRORS.pop(target, None)
+        save_quota_disk_cache()
     return res
 
 
@@ -1077,7 +1306,12 @@ def get_cached_quotas(accounts, include_meta=True):
     with _QUOTA_LOCK:
         for acc in accs:
             cached = _QUOTA_CACHE.get(acc)
-            result[acc] = copy.deepcopy(cached) if isinstance(cached, dict) else {}
+            entry = copy.deepcopy(cached) if isinstance(cached, dict) else {}
+            err_info = _QUOTA_ERRORS.get(acc)
+            if isinstance(err_info, dict) and err_info.get("error"):
+                entry["refresh_error"] = err_info["error"]
+                entry["refresh_error_at"] = err_info.get("at", 0.0)
+            result[acc] = entry
     recompute_cached_reset_deltas(result)
     if include_meta and accs:
         try:

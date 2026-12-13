@@ -550,9 +550,18 @@ let currentState = null;
           </span>`;
         }
 
-        // Subtle cache age so a stale quota number is never mistaken for a live one.
+        // Subtle cache age + honest stale indicator so a failed refresh never masquerades as live.
         const cachedAge = _formatCachedAge(q.cached_at);
-        const cacheNote = cachedAge || badgeReason;
+        const refreshErr = (q && q.refresh_error) ? String(q.refresh_error) : '';
+        const cacheNote = refreshErr
+          ? ('Stale · ' + (cachedAge || 'refresh needed'))
+          : (cachedAge || badgeReason);
+        const cacheNoteTitle = refreshErr
+          ? ('Last refresh failed: ' + refreshErr)
+          : badgeReason;
+        const cacheNoteClass = refreshErr
+          ? 'text-[9.5px] font-mono text-amber-300 truncate max-w-[200px]'
+          : 'text-[9.5px] font-mono swiss-text-muted truncate max-w-[200px]';
 
         let actionBtn = '';
         if (isActive) {
@@ -658,7 +667,7 @@ let currentState = null;
             ${renderAccountPlanRow(acc, q)}
             <div class="flex items-center justify-between text-[10.5px] min-h-[18px] gap-2">
               ${badgeHtml}
-              <span class="text-[9.5px] font-mono swiss-text-muted truncate max-w-[200px]" title="${badgeReason}">${cacheNote}</span>
+              <span class="${cacheNoteClass}" title="${_escHtml(cacheNoteTitle)}">${_escHtml(cacheNote)}</span>
             </div>
             ${dupWarning}
           </div>
@@ -842,7 +851,8 @@ let currentState = null;
       try {
         const res = await fetch('/api/refresh-quotas');
         const d = await res.json();
-        if (d && d.ok !== false && _applyQuotaRefreshResult(d)) {
+        if (d && d.quotas) _applyQuotaRefreshResult(d);
+        if (d && d.ok !== false) {
           showToast('Active account quota refreshed', 'success', 2500);
         } else {
           _showQuotaRefreshError(d);
@@ -867,7 +877,8 @@ let currentState = null;
       try {
         const res = await fetch('/api/refresh-quotas?email=' + encodeURIComponent(email));
         const d = await res.json();
-        if (d && d.ok !== false && _applyQuotaRefreshResult(d)) {
+        if (d && d.quotas) _applyQuotaRefreshResult(d);
+        if (d && d.ok !== false) {
           showToast(`Quota refreshed for <strong>${email}</strong>`, 'success', 2500);
         } else {
           _showQuotaRefreshError(d);
@@ -3897,7 +3908,7 @@ async function loadAnalytics() {
 
       const modeStatus = document.getElementById('quota-mode-status');
       if (modeStatus) {
-        modeStatus.innerText = off ? 'Local-Only' : (mode === 'active_auto_5m' ? 'Auto 5m' : 'Manual');
+        modeStatus.innerText = off ? 'Local-Only' : (mode === 'active_auto_5m' ? 'Live CLI' : 'Manual');
         modeStatus.style.color = off ? 'var(--sage-text)' : (mode === 'active_auto_5m' ? 'var(--amber-text)' : 'var(--text-primary)');
       }
 
@@ -3909,7 +3920,7 @@ async function loadAnalytics() {
           modePill.style.borderColor = 'var(--sage-border)';
           modePill.style.backgroundColor = 'var(--sage-bg)';
         } else if (mode === 'active_auto_5m') {
-          modePill.innerText = 'Auto Active 5m · ~3.5/10 Risk';
+          modePill.innerText = 'Live Active (CLI) · ~45s';
           modePill.style.color = 'var(--amber-text)';
           modePill.style.borderColor = 'var(--amber-border)';
           modePill.style.backgroundColor = 'var(--amber-bg)';
@@ -3926,7 +3937,7 @@ async function loadAnalytics() {
         if (off) {
           modeSummary.innerText = 'Zero Google API calls and zero Windows Credential Manager reads. Offline analytics & HUD only.';
         } else if (mode === 'active_auto_5m') {
-          modeSummary.innerText = 'Refreshes only the active account every ~5 minutes while this window is open. Inactive accounts are never polled.';
+          modeSummary.innerText = 'Refreshes only the active account every ~45s + after turns via the official agy CLI (backs off to 5m when idle). Inactive accounts are never polled.';
         } else {
           modeSummary.innerText = 'Refreshes the active account only when you click Refresh. Zero background polling.';
         }
@@ -3959,8 +3970,8 @@ async function loadAnalytics() {
           if (compactPill) compactPill.title = 'Local-Only Safe (~0.5/10 risk · 0 Google API calls) — click to switch Safety Mode';
         } else if (mode === 'active_auto_5m') {
           compactDot.style.backgroundColor = 'var(--amber-text)';
-          compactLabel.innerText = 'Auto Active 5m';
-          if (compactPill) compactPill.title = 'Auto Active 5m (~3.5/10 risk · active account only while open) — click to switch Safety Mode';
+          compactLabel.innerText = 'Live Active';
+          if (compactPill) compactPill.title = 'Live Active (~45s + post-turn via official agy CLI · active account only) — click to switch Safety Mode';
         } else {
           compactDot.style.backgroundColor = 'var(--accent)';
           compactLabel.innerText = 'Manual Active';
@@ -4015,7 +4026,7 @@ async function loadAnalytics() {
           if (mode === 'off') {
             showToast('Local-Only Safe Mode enabled — zero Google API requests and no credential reads.', 'success', 4500);
           } else if (mode === 'active_auto_5m') {
-            showToast('Auto Active enabled — the active account is refreshed every ~5 minutes while this window is open.', 'success', 4500);
+            showToast('Live Active enabled — active account refreshes every ~45s + after turns via official agy CLI.', 'success', 4500);
           } else {
             showToast('Manual Active Only enabled — quotas refresh only when you ask.', 'success', 4500);
           }
