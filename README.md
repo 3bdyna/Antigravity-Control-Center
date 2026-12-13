@@ -9,7 +9,7 @@
 > **100% local · Windows DPAPI-encrypted credentials · Zero telemetry · SHA-256 verified built-in auto-updater**
 
 ![Antigravity Control Center — Accounts & Quotas Overview](docs/screenshots/accounts-overview.png)
-*Multi-account overview for Google Antigravity IDE with live 5-hour & weekly quota bars, Windows DPAPI-encrypted storage, smart standby recommendations, and real-time token velocity.*
+*Multi-account overview for Google Antigravity IDE with live 5-hour & weekly quota bars, Windows DPAPI-encrypted storage, smart standby recommendations, real-time token velocity, and the auto-detected OpenCode Go card with its interactive Monthly Usage & Pace forecast chart.*
 
 ---
 
@@ -21,6 +21,7 @@ Hitting model rate limits mid-session or guessing when your Google Antigravity I
 - **Parallel Real-Time Quota Polling & Usage Monitor:** Concurrently track Antigravity model quotas across accounts with local caching (`quotas_cache.json`) and dynamic Antigravity Hub version detection—monitoring **5-hour cycle** and **weekly quotas** for **Gemini** and **Claude & GPT**, reset countdowns, smart recommendations (`Active`, `Active (Low)`, `Recommended`, `Cooldown`, `Standby`), and optional **Auto-Pilot** switching.
 - **Subscription Tier Badges & Renewal Countdowns:** Automatically detects each account's Google subscription tier (`PRO`, `ULTRA`, `PLUS`, `FREE`) under its email on the dashboard, with 1-click inline editing for optional custom tags (e.g., `Jio`), hide/unhide toggles, and subscription end/renewal countdowns (including monthly rollover and expiry warnings, stored locally in `account_meta.json`).
 - **Live Antigravity IDE Top-Bar Integration:** Automatically displays a live quota indicator pill inside the Antigravity IDE titlebar via `AntigravityAsarWatchdog` (`scripts/auto_patch_antigravity.js` & `scripts/antigravity-drag-daemon.js`) whenever Antigravity IDE and Node.js are installed, while keeping Antigravity's official updater cache (`%LOCALAPPDATA%\antigravity-updater`) untouched.
+- **OpenCode Go Live Quotas & Monthly Pace Chart *(Auto-Detected)*:** When OpenCode is detected locally, the Accounts page displays a dedicated **OpenCode Go** card tracking live **5-hour**, **weekly**, and **monthly** limits alongside an interactive **Monthly Usage & Pace** SVG chart—showing cumulative daily burn anchored to your live monthly quota, per-day delta and request hover tooltips, a 100% threshold reference line, and an end-of-cycle pace projection. Stays completely hidden if OpenCode is absent or disabled.
 - **Local Token, Session & OpenCode Go Analytics (SQLite):** Background transcript watcher persists token usage into local SQLite (`tokens_history.db`, WAL mode) and streams live updates over local SSE (`127.0.0.1:28795`). Track token volume, prompt cache hit rate, I/O ratio, separate Antigravity & OpenCode Go decode speeds (`tok/s`), 52-week heatmaps, model breakdowns, and subagent fleets, export to **Executive HTML / CSV / JSON / SQLite**, and auto-detect optional companion tools (**OpenCode Go / DeepSeek**, **[`context-mode`](https://github.com/mksglu/context-mode)**, and **[`agy-fast`](https://github.com/INK-Q/agy-fast)**)—staying completely hidden when not installed.
 - **Security & Privacy First:** All credentials are encrypted locally via Windows DPAPI, guarded by a single-instance low-memory tray daemon, and updated via a stdlib-only SHA-256 auto-updater (`updater.py`) with strict HTTPS, trusted-host redirect validation, and `hmac.compare_digest` verification.
 
@@ -39,7 +40,7 @@ Inspect lifetime or per-account usage across **Today**, **Last 7D**, **Month**, 
 ![Antigravity Control Center — All-Time Token Analytics](docs/screenshots/token-analytics.png)
 
 ### OpenCode Go & DeepSeek Telemetry *(Auto-Detected)*
-When local OpenCode data (`~/.local/share/opencode/opencode.db`) is present, Control Center reads it strictly read-only (`?mode=ro`) to surface **OpenCode Go / DeepSeek** decode speed (`tok/s`), Time to First Token (TTFT), prompt cache hit rate, API-equivalent value, tool-call latency breakdown, and turn-by-turn worker inspection. Users without OpenCode (or with tracking disabled in Settings) see zero extra UI clutter.
+When local OpenCode data (`~/.local/share/opencode/opencode.db`) is present, Control Center reads it strictly read-only (`?mode=ro`) to power both the Accounts-page **OpenCode Go** quota & **Monthly Usage & Pace** forecast card (shown above) and a full analytics view surfacing **OpenCode Go / DeepSeek** decode speed (`tok/s`), Time to First Token (TTFT), prompt cache hit rate, API-equivalent value, tool-call latency breakdown, and turn-by-turn worker inspection. Users without OpenCode (or with tracking disabled in Settings) see zero extra UI clutter.
 
 ![Antigravity Control Center — OpenCode Go & DeepSeek Telemetry](docs/screenshots/opencode-go-analytics.png)
 
