@@ -28,11 +28,13 @@
 
 On your first launch, the **Accounts** tab presents all 3 safety tiers up front; once you pick a mode (or click **Hide**), it collapses into a compact **Safety Mode pill** next to **Live Sync** so everyday usage stays clutter-free — click that pill anytime to switch modes (synced automatically with **Session & Fleet → Privacy & Safety**):
 
-| Mode | Setting Value | Outbound Google Calls | Best For |
-| --- | --- | --- | --- |
-| **Local-Only Safe** | `off` | **Zero** (0 API calls, 0 Credential Manager reads) | Maximum safety — offline token/session analytics, heatmaps, exports, OpenCode Go telemetry, and Local Mode HUD only. |
-| **Manual Active** *(Default / Recommended)* | `manual_active` | **On-demand only** (active account when you click **Refresh**) | Balanced everyday use — zero background polling, with 401 stop-on-expiry, 30m 403 cooldowns, and exponential 429 backoff. |
-| **Auto Active (5m)** | `active_auto_5m` | **Active account only**, every ~5 min while the window is open | Live dashboard monitoring without ever polling inactive accounts. |
+| Mode | Setting Value | Est. ToS Risk | Outbound Google Calls | Best For |
+| --- | --- | --- | --- | --- |
+| **Local-Only Safe** | `off` | **~0.5 / 10** | **Zero** (0 API calls, 0 Credential Manager reads) | Maximum safety — offline token/session analytics, heatmaps, exports, OpenCode Go telemetry, and Local Mode HUD only. |
+| **Manual Active** *(Default / Recommended)* | `manual_active` | **~2.5 / 10** | **On-demand only** (active account when you click **Refresh**) | Balanced everyday use — zero background polling, with 401 stop-on-expiry, 30m 403 cooldowns, and exponential 429 backoff. |
+| **Auto Active (5m)** | `active_auto_5m` | **~3.5 / 10** | **Active account only**, every ~5 min while the window is open | Live dashboard monitoring without ever polling inactive accounts. |
+
+> *Risk ratings are realistic estimates for normal single/occasional account use — rapidly hopping between multiple accounts on one IP raises Google account-policy risk regardless of which polling mode you select.*
 
 ### ✅ What is 100% local, offline, and ToS-neutral
 

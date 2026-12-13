@@ -1641,6 +1641,15 @@ span svg + span,
 .safety-mode-btn.active .safety-mode-title {
   color: var(--text-primary);
 }
+.safety-mode-rec {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  margin-left: 5px;
+}
 .safety-mode-tag {
   font-family: var(--font-mono);
   font-size: 9.5px;

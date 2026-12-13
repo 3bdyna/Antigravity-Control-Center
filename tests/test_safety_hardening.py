@@ -496,6 +496,9 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
             "selectSafetyModeFromCard('active_auto_5m')",
             "toggleSafetyModePicker()",
             "dismissSafetyModePicker()",
+            "Risk ~0.5/10",
+            "Risk ~2.5/10",
+            "Risk ~3.5/10",
         ):
             self.assertIn(marker, page1, f"Page 1 (#page-accounts) must expose {marker}")
 

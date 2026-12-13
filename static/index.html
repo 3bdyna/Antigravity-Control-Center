@@ -6,7 +6,7 @@
   <link rel="icon" type="image/png" href="/static/app_icon.png">
   <style>html,body{background:#111110;color:#f2f0ea;margin:0;}</style>
   <link rel="stylesheet" href="/static/tailwind.css">
-  <link rel="stylesheet" href="/static/styles.css?v=14">
+  <link rel="stylesheet" href="/static/styles.css?v=15">
 </head>
 <body class="bg-canvas swiss-text-primary min-h-screen flex flex-col antialiased">
 
@@ -160,9 +160,9 @@
                 <span class="safety-mode-dot" aria-hidden="true"></span>
                 <span class="safety-mode-title">Local-Only Safe</span>
               </span>
-              <span class="safety-mode-tag safety-tag-safe">0 Google API</span>
+              <span class="safety-mode-tag safety-tag-safe">Risk ~0.5/10</span>
             </div>
-            <div class="safety-mode-desc">Zero Google calls &amp; zero credential reads. Offline analytics &amp; HUD only.</div>
+            <div class="safety-mode-desc">0 Google API calls &amp; 0 credential reads. Offline analytics &amp; HUD only.</div>
           </button>
 
           <button type="button" id="safety-mode-btn-manual_active" data-safety-mode="manual_active" role="radio" aria-checked="true" onclick="selectSafetyModeFromCard('manual_active')" class="safety-mode-btn active active-manual">
@@ -170,8 +170,9 @@
               <span class="safety-mode-title-wrap">
                 <span class="safety-mode-dot" aria-hidden="true"></span>
                 <span class="safety-mode-title">Manual Active</span>
+                <span class="safety-mode-rec">Rec</span>
               </span>
-              <span class="safety-mode-tag safety-tag-manual">Recommended</span>
+              <span class="safety-mode-tag safety-tag-manual">Risk ~2.5/10</span>
             </div>
             <div class="safety-mode-desc">Checks active account only when you click Refresh. No background polling.</div>
           </button>
@@ -182,10 +183,14 @@
                 <span class="safety-mode-dot" aria-hidden="true"></span>
                 <span class="safety-mode-title">Auto Active (5m)</span>
               </span>
-              <span class="safety-mode-tag safety-tag-auto">While Open</span>
+              <span class="safety-mode-tag safety-tag-auto">Risk ~3.5/10</span>
             </div>
-            <div class="safety-mode-desc">Refreshes active account every 5m while open. Never polls inactive accounts.</div>
+            <div class="safety-mode-desc">Polls active account every 5m while open. Never polls inactive accounts.</div>
           </button>
+        </div>
+
+        <div class="text-[10px] font-mono swiss-text-muted leading-snug">
+          Realistic ToS estimates for normal usage &mdash; rapid multi-account hopping on one IP raises risk regardless of mode.
         </div>
       </div>
 
@@ -1053,9 +1058,9 @@
           <div class="space-y-1">
             <label class="swiss-micro-label" for="settings-quota-mode">Quota Refresh Mode</label>
             <select id="settings-quota-mode" onchange="updateQuotaPollingMode(this.value)" class="swiss-select w-full h-7 text-xs">
-              <option value="off">Local-Only Safe Mode (0 Google API)</option>
-              <option value="manual_active" selected>Manual Active Only (Recommended)</option>
-              <option value="active_auto_5m">Auto Active (5m while open)</option>
+              <option value="off">Local-Only Safe Mode (0 Google API · ~0.5/10 risk)</option>
+              <option value="manual_active" selected>Manual Active Only (Recommended · ~2.5/10 risk)</option>
+              <option value="active_auto_5m">Auto Active 5m while open (~3.5/10 risk)</option>
             </select>
             <div class="text-[10px] swiss-text-muted font-mono leading-relaxed">
               Local-Only makes zero Google requests. Manual checks refresh the active account only when you ask.

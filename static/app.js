@@ -3841,17 +3841,17 @@ async function loadAnalytics() {
       const modePill = document.getElementById('safety-mode-active-pill');
       if (modePill) {
         if (off) {
-          modePill.innerText = 'Local-Only · 0 Google API';
+          modePill.innerText = 'Local-Only · ~0.5/10 Risk';
           modePill.style.color = 'var(--sage-text)';
           modePill.style.borderColor = 'var(--sage-border)';
           modePill.style.backgroundColor = 'var(--sage-bg)';
         } else if (mode === 'active_auto_5m') {
-          modePill.innerText = 'Auto Active · Every 5m';
+          modePill.innerText = 'Auto Active 5m · ~3.5/10 Risk';
           modePill.style.color = 'var(--amber-text)';
           modePill.style.borderColor = 'var(--amber-border)';
           modePill.style.backgroundColor = 'var(--amber-bg)';
         } else {
-          modePill.innerText = 'Manual Active · On Demand';
+          modePill.innerText = 'Manual Active · ~2.5/10 Risk';
           modePill.style.color = 'var(--text-primary)';
           modePill.style.borderColor = 'var(--border-strong)';
           modePill.style.backgroundColor = 'var(--bg-well)';
@@ -3893,15 +3893,15 @@ async function loadAnalytics() {
         if (off) {
           compactDot.style.backgroundColor = 'var(--sage-text)';
           compactLabel.innerText = 'Local-Only Safe';
-          if (compactPill) compactPill.title = 'Local-Only Safe Mode (0 Google API calls) — click to switch Safety Mode';
+          if (compactPill) compactPill.title = 'Local-Only Safe (~0.5/10 risk · 0 Google API calls) — click to switch Safety Mode';
         } else if (mode === 'active_auto_5m') {
           compactDot.style.backgroundColor = 'var(--amber-text)';
           compactLabel.innerText = 'Auto Active 5m';
-          if (compactPill) compactPill.title = 'Auto Active (5m while open) — click to switch Safety Mode';
+          if (compactPill) compactPill.title = 'Auto Active 5m (~3.5/10 risk · active account only while open) — click to switch Safety Mode';
         } else {
           compactDot.style.backgroundColor = 'var(--accent)';
           compactLabel.innerText = 'Manual Active';
-          if (compactPill) compactPill.title = 'Manual Active Only (refresh on demand) — click to switch Safety Mode';
+          if (compactPill) compactPill.title = 'Manual Active (~2.5/10 risk · refresh on demand only) — click to switch Safety Mode';
         }
       }
       syncSafetyModePickerVisibility();
