@@ -451,8 +451,7 @@ let currentState = null;
       const active = currentState.active;
       const accounts = currentState.accounts || [];
       const quotas = currentState.quotas || {};
-      const best = currentState.best;
-      const recommendations = currentState.recommendations || {};
+      const statuses = currentState.statuses || {};
 
       document.getElementById('active-account-text').innerText = active;
       document.getElementById('active-acc-display').innerText = active;
@@ -499,23 +498,33 @@ let currentState = null;
         const q = quotas[acc] || {};
         const gemini = q.gemini || {};
         const claude = q.claude || {};
-        const rec = recommendations[acc] || {};
 
         const card = document.createElement('div');
         card.className = `${isActive ? 'acc-card acc-card-active' : 'acc-card'} p-4 flex flex-col min-h-[224px]${isHiddenCard ? ' opacity-80' : ''}`;
 
-        let badgeHtml = '';
-        const badgeLabel = rec.badge_label || (isActive ? 'Active' : (acc === best ? 'Recommended' : 'Standby'));
-        const badgeColor = rec.badge_color || (isActive ? 'emerald' : (acc === best ? 'white' : 'gray'));
-        const reasonText = rec.reason || (isActive ? 'Active • Quota Healthy' : 'Standby • Ready');
+        // Neutral Active / Saved status comes straight from the backend. No quota-hopping
+        // "recommended" logic: an account is simply the active profile or a saved one.
+        const statusInfo = statuses[acc] || null;
+        let badgeLabel = isActive ? 'Active' : 'Saved';
+        let badgeColor = isActive ? 'emerald' : 'gray';
+        let badgeReason = isActive ? 'Active Profile' : 'Saved Profile';
+        if (statusInfo) {
+          if (statusInfo.status) {
+            const isActiveStatus = statusInfo.status === 'active';
+            badgeLabel = statusInfo.badge_label || (isActiveStatus ? 'Active' : 'Saved');
+            badgeColor = statusInfo.badge_color || (isActiveStatus ? 'emerald' : 'gray');
+            badgeReason = statusInfo.reason || (isActiveStatus ? 'Active Profile' : 'Saved Profile');
+          } else {
+            if (statusInfo.badge_label) badgeLabel = statusInfo.badge_label;
+            if (statusInfo.badge_color) badgeColor = statusInfo.badge_color;
+            if (statusInfo.reason) badgeReason = statusInfo.reason;
+          }
+        }
 
+        let badgeHtml = '';
         if (badgeColor === 'emerald') {
           badgeHtml = `<span class="inline-flex items-center text-[10.5px] font-medium swiss-text-sage font-mono">
             <span class="status-dot w-1.5 h-1.5 mr-1.5 inline-block shrink-0" style="background-color: var(--sage-text); border-radius: 1px;" aria-hidden="true"></span><span>${badgeLabel}</span>
-          </span>`;
-        } else if (badgeColor === 'blue' || badgeColor === 'white') {
-          badgeHtml = `<span class="inline-flex items-center text-[10.5px] font-medium swiss-text-primary font-mono">
-            <span class="status-dot w-1.5 h-1.5 mr-1.5 inline-block shrink-0" style="background-color: var(--text-primary); border-radius: 1px;" aria-hidden="true"></span><span>${badgeLabel}</span>
           </span>`;
         } else if (badgeColor === 'amber') {
           badgeHtml = `<span class="inline-flex items-center text-[10.5px] font-medium text-amber-300 font-mono">
@@ -526,6 +535,10 @@ let currentState = null;
             <span class="status-dot w-1.5 h-1.5 mr-1.5 inline-block shrink-0" style="background-color: var(--text-muted); border-radius: 1px;" aria-hidden="true"></span><span>${badgeLabel}</span>
           </span>`;
         }
+
+        // Subtle cache age so a stale quota number is never mistaken for a live one.
+        const cachedAge = _formatCachedAge(q.cached_at);
+        const cacheNote = cachedAge || badgeReason;
 
         let actionBtn = '';
         if (isActive) {
@@ -550,6 +563,21 @@ let currentState = null;
           deleteBtn = `<button type="button" onclick="deleteAccount('${acc}')" title="Delete Account" aria-label="Delete ${acc}" class="swiss-btn h-6 w-6 swiss-text-muted flex items-center justify-center shrink-0">
             <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
           </button>`;
+        }
+
+        // Per-card single-account quota refresh (standby/saved cards only — the active
+        // account is refreshed from the header button). Disabled in Local-Only Safe Mode.
+        let singleRefreshBtn = '';
+        if (!isActive) {
+          const pollOff = _isQuotaPollingOff();
+          const singleRefreshTitle = pollOff
+            ? 'Quota refresh is disabled in Local-Only Safe Mode'
+            : 'Refresh this account\u2019s quota now';
+          singleRefreshBtn = `<button type="button" data-refresh-acc="${acc}" onclick="refreshSingleAccount('${acc}', this)" title="${singleRefreshTitle}" aria-label="Refresh quota for ${acc}"` +
+            (pollOff ? ' disabled style="opacity: 0.4; cursor: not-allowed;"' : '') +
+            ` class="swiss-btn h-6 w-6 swiss-text-muted flex items-center justify-center shrink-0">
+              <svg class="refresh-acc-icon w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+            </button>`;
         }
 
         const isDup = q.is_duplicate || (q.google_account && q.google_account !== acc);
@@ -608,14 +636,15 @@ let currentState = null;
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${actionBtn}
+                ${singleRefreshBtn}
                 ${hideBtn}
                 ${deleteBtn}
               </div>
             </div>
             ${renderAccountPlanRow(acc, q)}
-            <div class="flex items-center justify-between text-[10.5px] min-h-[18px]">
+            <div class="flex items-center justify-between text-[10.5px] min-h-[18px] gap-2">
               ${badgeHtml}
-              <span class="text-[9.5px] font-mono swiss-text-muted truncate max-w-[200px]" title="${reasonText}">${reasonText}</span>
+              <span class="text-[9.5px] font-mono swiss-text-muted truncate max-w-[200px]" title="${badgeReason}">${cacheNote}</span>
             </div>
             ${dupWarning}
           </div>
@@ -663,14 +692,20 @@ let currentState = null;
         });
         const d = await res.json();
         if (d.ok) {
-          const extra = d.restarted ? ' (Restarting Antigravity IDE...)' : '';
+          const extra = d.restarted ? ' (Antigravity restarting...)' : '';
           showToast(`Active account switched to <strong>${email}</strong>${extra}`, 'success');
-          await fetchStatus(true);
+          await fetchStatus(false);
         } else if (d.ai_generating && !force) {
-          if (confirm('Antigravity AI is currently generating a response. Switching now will restart the IDE and interrupt it. Switch anyway?')) {
+          if (confirm('Antigravity AI is currently generating a response. Switching now will restart Antigravity and interrupt it. Switch anyway?')) {
             return switchAccount(email, true);
           }
-          showToast('Switch cancelled to protect active AI generation', 'info');
+          showToast('Switch cancelled to protect the active AI generation', 'info');
+        } else if (d.rapid_switch && !force) {
+          const waited = d.seconds_since_last !== undefined ? ` (${d.seconds_since_last}s ago)` : '';
+          if (confirm('You switched accounts very recently' + waited + '. Doing it again so quickly can look suspicious to Google and may temporarily lock quota checks. Switch anyway?')) {
+            return switchAccount(email, true);
+          }
+          showToast('Rapid switch cancelled — wait a moment before switching again', 'info');
         } else {
           showToast('Switch error: ' + (d.error || 'Unknown'), 'error');
         }
@@ -690,7 +725,7 @@ let currentState = null;
         const d = await res.json();
         if (d.ok) {
           showToast(`Account ${email} removed`, 'info');
-          await fetchStatus(true);
+          await fetchStatus(false);
         } else {
           showToast('Delete blocked: ' + (d.error || 'Unknown error'), 'error');
         }
@@ -699,85 +734,180 @@ let currentState = null;
       }
     }
 
-    async function refreshAllQuotas(force=true) {
+    // ==========================================
+    // Opt-in quota refresh (never background-polls every account)
+    // ==========================================
+    function _quotaPollingMode() {
+      const st = currentState || {};
+      let mode = st.quota_polling_mode;
+      if (mode === undefined || mode === null) {
+        const settings = st.settings || {};
+        mode = settings.quota_polling_mode;
+      }
+      if (mode === 'off' || mode === 'active_auto_5m') return mode;
+      return 'manual_active';
+    }
+
+    function _isQuotaPollingOff() {
+      return _quotaPollingMode() === 'off';
+    }
+
+    function _floatingHudEnabled() {
+      const st = currentState || {};
+      if (st.enable_floating_hud !== undefined && st.enable_floating_hud !== null) {
+        return Boolean(st.enable_floating_hud);
+      }
+      const settings = st.settings || {};
+      if (settings.enable_floating_hud !== undefined && settings.enable_floating_hud !== null) {
+        return Boolean(settings.enable_floating_hud);
+      }
+      return true;
+    }
+
+    function _formatCachedAge(cachedAt) {
+      if (cachedAt === undefined || cachedAt === null || cachedAt === '') return '';
+      let ms = NaN;
+      if (typeof cachedAt === 'number') {
+        ms = cachedAt > 1e11 ? cachedAt : cachedAt * 1000;
+      } else if (typeof cachedAt === 'string') {
+        const trimmed = cachedAt.trim();
+        const asNum = Number(trimmed);
+        if (isFinite(asNum) && asNum > 0 && trimmed.indexOf('-') === -1 && trimmed.indexOf('T') === -1 && trimmed.indexOf(' ') === -1) {
+          ms = asNum > 1e11 ? asNum : asNum * 1000;
+        } else {
+          // Normalize space-separated timestamps and treat zone-less values as UTC.
+          let iso = trimmed.replace(' ', 'T');
+          if (iso.length > 10 && iso.indexOf('T') > -1 && iso.indexOf('Z') === -1 && iso.indexOf('+') === -1) {
+            const afterDate = iso.slice(10);
+            if (afterDate.indexOf('-') === -1) iso = iso + 'Z';
+          }
+          ms = Date.parse(iso);
+        }
+      }
+      if (!isFinite(ms) || ms <= 0) return '';
+      const secs = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+      if (secs < 60) return 'Updated just now';
+      const mins = Math.floor(secs / 60);
+      if (mins < 60) return `Updated ${mins}m ago`;
+      const hours = Math.floor(mins / 60);
+      if (hours < 24) return `Updated ${hours}h ago`;
+      return 'Cached';
+    }
+
+    function _applyQuotaRefreshResult(d) {
+      if (!d || !d.quotas) return false;
+      if (currentState) {
+        currentState.quotas = d.quotas;
+        if (d.statuses) currentState.statuses = d.statuses;
+        if (d.opencode_go_usage) {
+          currentState.opencode_go_usage = d.opencode_go_usage;
+          const settingEnabled = currentState.enable_opencode_tracking !== false;
+          syncOpenCodeVisibility(currentState.opencode || null, settingEnabled);
+        }
+      }
+      renderAccounts();
+      return true;
+    }
+
+    function _showQuotaRefreshError(d) {
+      if (d && d.mode === 'off') {
+        showToast('Local-Only Safe Mode is active — no Google API requests are made. Change Quota Refresh Mode in Settings to refresh quotas.', 'info', 5000);
+        return;
+      }
+      showToast('Quota refresh failed: ' + ((d && d.error) || 'Unknown error'), 'error', 4500);
+    }
+
+    // Header refresh: ACTIVE account only.
+    async function refreshActiveQuota() {
+      if (_isQuotaPollingOff()) {
+        showToast('Local-Only Safe Mode is active — quota refresh is disabled (0 Google API requests).', 'info', 4500);
+        return;
+      }
       const icon = document.getElementById('refresh-icon');
       if (icon) icon.classList.add('animate-spin');
       try {
-        const res = await fetch('/api/refresh-quotas?force=' + (force ? '1' : '0'));
+        const res = await fetch('/api/refresh-quotas');
         const d = await res.json();
-        if (d && d.quotas) {
-          currentState.quotas = d.quotas;
-          currentState.best = d.best;
-          if (d.opencode_go_usage) {
-            currentState.opencode_go_usage = d.opencode_go_usage;
-            const settingEnabled = currentState.enable_opencode_tracking !== false;
-            syncOpenCodeVisibility(currentState.opencode || null, settingEnabled);
-          }
-          renderAccounts();
-          showToast('Quotas refreshed successfully', 'success', 2500);
+        if (d && d.ok !== false && _applyQuotaRefreshResult(d)) {
+          showToast('Active account quota refreshed', 'success', 2500);
+        } else {
+          _showQuotaRefreshError(d);
         }
       } catch (e) {
-        console.error('Refresh error:', e);
+        showToast('Quota refresh failed: ' + e.message, 'error', 4000);
       } finally {
         if (icon) setTimeout(() => icon.classList.remove('animate-spin'), 400);
       }
     }
 
-    async function toggleAutopilot() {
-      const cur = currentState ? currentState.autopilot : false;
-      const res = await fetch('/api/toggle-autopilot', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({enable: !cur})
-      });
-      const d = await res.json();
-      if (currentState) {
-        currentState.autopilot = d.autopilot;
-        currentState.autopilot_status = d.autopilot ? 'Active (Monitoring)' : 'OFF';
+    // Per-card refresh: ONE explicit standby/saved account, sequentially.
+    async function refreshSingleAccount(email, btn) {
+      if (!email) return;
+      if (_isQuotaPollingOff()) {
+        showToast('Local-Only Safe Mode is active — quota refresh is disabled (0 Google API requests).', 'info', 4500);
+        return;
       }
-      updateAutopilotUI();
-      showToast(`Auto-Pilot turned <strong>${d.autopilot ? 'ON' : 'OFF'}</strong>`, d.autopilot ? 'success' : 'info');
+      const icon = btn ? btn.querySelector('.refresh-acc-icon') : null;
+      if (btn) btn.disabled = true;
+      if (icon) icon.classList.add('animate-spin');
+      try {
+        const res = await fetch('/api/refresh-quotas?email=' + encodeURIComponent(email));
+        const d = await res.json();
+        if (d && d.ok !== false && _applyQuotaRefreshResult(d)) {
+          showToast(`Quota refreshed for <strong>${email}</strong>`, 'success', 2500);
+        } else {
+          _showQuotaRefreshError(d);
+        }
+      } catch (e) {
+        showToast('Quota refresh failed: ' + e.message, 'error', 4000);
+      } finally {
+        if (btn) btn.disabled = false;
+        if (icon) setTimeout(() => icon.classList.remove('animate-spin'), 400);
+      }
     }
 
-    function updateAutopilotUI() {
-      const on = currentState ? currentState.autopilot : false;
-      const statusText = (currentState && currentState.autopilot_status) ? currentState.autopilot_status : (on ? 'Active (Monitoring)' : 'OFF');
-      const textElem = document.getElementById('autopilot-text');
-      const dotElem = document.getElementById('autopilot-dot');
-      const detailElem = document.getElementById('autopilot-detail');
-
-      if (textElem) {
-        if (!on) {
-          textElem.innerText = 'OFF';
-        } else if (statusText.startsWith('Waiting')) {
-          textElem.innerText = 'WAITING IDLE';
-        } else if (statusText.startsWith('Switching')) {
-          textElem.innerText = 'SWITCHING...';
-        } else if (statusText.startsWith('Cooldown')) {
-          textElem.innerText = 'COOLDOWN';
-        } else {
-          textElem.innerText = 'ARMED';
-        }
-        textElem.title = statusText;
-      }
-      if (dotElem) {
-        if (!on) {
-          dotElem.className = 'w-1.5 h-1.5 rounded-full bg-gray-600 shrink-0';
-        } else if (statusText.startsWith('Waiting')) {
-          dotElem.className = 'w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0';
-        } else if (statusText.startsWith('Switching')) {
-          dotElem.className = 'w-1.5 h-1.5 rounded-full bg-white animate-pulse shrink-0';
-        } else {
-          dotElem.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0';
+    // Clean Sign-Out: gracefully close Antigravity, clear the session credential,
+    // and relaunch it into Google's official sign-in screen.
+    async function cleanSignOutAntigravity(force = false) {
+      if (!force) {
+        if (!confirm('Sign out of Antigravity cleanly? This will close Antigravity, clear the current session credential, and reopen Google\u2019s official login screen.')) {
+          return;
         }
       }
-      if (detailElem) {
-        if (on && statusText && statusText !== 'OFF' && statusText !== 'Active (Monitoring)' && statusText !== 'Idle (Monitoring)') {
-          detailElem.innerText = statusText;
-          detailElem.title = statusText;
-          detailElem.classList.remove('hidden');
+      const btn = document.getElementById('btn-clean-signout');
+      const prevLabel = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<span>Signing out...</span>';
+      }
+      try {
+        const res = await fetch('/api/sign-out', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force: Boolean(force) })
+        });
+        const d = await res.json();
+        if (d && d.ok) {
+          showToast('Signed out — Antigravity is relaunching into Google\u2019s official sign-in screen.', 'success', 5000);
+          await fetchStatus(false);
+        } else if (d && d.ai_generating && !force) {
+          if (confirm('Antigravity AI is currently generating a response. Signing out now will close Antigravity and interrupt it. Sign out anyway?')) {
+            if (btn) {
+              btn.disabled = false;
+              btn.innerHTML = prevLabel;
+            }
+            return cleanSignOutAntigravity(true);
+          }
+          showToast('Clean sign-out cancelled to protect the active AI generation', 'info');
         } else {
-          detailElem.classList.add('hidden');
+          showToast('Clean sign-out failed: ' + ((d && d.error) || 'Unknown error'), 'error', 5000);
+        }
+      } catch (e) {
+        showToast('Clean sign-out failed: ' + e.message, 'error', 4500);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = prevLabel;
         }
       }
     }
@@ -788,8 +918,8 @@ let currentState = null;
         currentState = await res.json();
         try { localStorage.setItem('ag_last_status', JSON.stringify(currentState)); } catch (e) {}
         renderAccounts();
-        updateAutopilotUI();
-        updateAntigravityPatchUI();
+        updateLegacyPatchBanner();
+        updateSafetySettingsUI();
         syncOpenCodeVisibility(
           currentState ? currentState.opencode : null,
           currentState ? currentState.enable_opencode_tracking !== false : true
@@ -962,7 +1092,7 @@ let currentState = null;
             'success',
             3500
           );
-          await fetchStatus(true);
+          await fetchStatus(false);
         } else {
           throw new Error((d && d.error) || 'unknown error');
         }
@@ -3600,105 +3730,167 @@ async function loadAnalytics() {
       }
     }
 
-    function updateAntigravityPatchUI() {
-      const state = currentState || {};
-      const restartNeeded = Boolean(state.antigravity_restart_needed);
-      const reason = state.antigravity_patch_reason || '';
-      const staged = Boolean(state.antigravity_patch_staged);
-      const autoEnabled = state.auto_restart_antigravity_on_patch !== false;
+    // ==========================================
+    // Legacy patch notice + Privacy & Safety controls
+    // ==========================================
+    const LEGACY_PATCH_DISMISS_KEY = 'ag_legacy_patch_dismissed';
 
-      const banner = document.getElementById('ag-restart-banner');
-      if (banner) {
-        banner.classList.toggle('hidden', !restartNeeded);
-      }
-
-      const sub = document.getElementById('ag-restart-banner-sub');
-      if (sub) {
-        if (reason === 'ai_busy') {
-          sub.innerText = staged
-            ? 'Skipped auto-restart because an AI agent was generating. The patch is staged safely and will be applied the next time Antigravity restarts.'
-            : 'Skipped auto-restart because an AI agent was generating. Click to restart Antigravity once ready.';
-        } else if (reason === 'session_active') {
-          sub.innerText = staged
-            ? 'Skipped auto-restart because Antigravity was already open. The patch is staged safely and will be applied the next time Antigravity restarts.'
-            : 'Skipped auto-restart because Antigravity was already open. Click to restart Antigravity and load the top-bar indicator.';
-        } else {
-          sub.innerText = staged
-            ? 'Top-bar patch is staged safely. Restart Antigravity once to apply and reconnect it.'
-            : 'app.asar was re-patched on disk. Restart Antigravity once to reconnect the top-bar indicator.';
-        }
-      }
-
-      const bannerToggle = document.getElementById('banner-auto-restart-toggle');
-      if (bannerToggle) bannerToggle.checked = autoEnabled;
-
-      const settingsToggle = document.getElementById('settings-auto-restart-toggle');
-      if (settingsToggle) settingsToggle.checked = autoEnabled;
-
-      const statusLabel = document.getElementById('auto-restart-status-label');
-      if (statusLabel) {
-        statusLabel.innerText = autoEnabled ? 'ON' : 'OFF';
-        statusLabel.style.color = autoEnabled ? 'var(--sage-text)' : '';
+    function _legacyPatchDismissed() {
+      try {
+        return localStorage.getItem(LEGACY_PATCH_DISMISS_KEY) === '1';
+      } catch (e) {
+        return false;
       }
     }
 
-    async function restartAntigravityFromBanner() {
-      const btn = document.getElementById('btn-banner-restart-ag');
-      const prevText = btn ? btn.innerText : '';
-      if (btn) {
-        btn.disabled = true;
-        btn.innerText = 'Restarting...';
+    function updateLegacyPatchBanner() {
+      const banner = document.getElementById('legacy-patch-banner');
+      if (!banner) return;
+
+      const legacy = (currentState && currentState.legacy_patch) || null;
+      const detected = Boolean(legacy && legacy.detected);
+      const asarPatched = Boolean(legacy && legacy.asar_patched);
+      const dragDaemon = Boolean(legacy && legacy.drag_daemon_running);
+
+      const visible = detected && !_legacyPatchDismissed();
+      banner.classList.toggle('opt-hidden', !visible);
+      if (!visible) return;
+
+      const sub = document.getElementById('legacy-patch-banner-sub');
+      if (!sub) return;
+
+      const parts = [];
+      if (asarPatched) {
+        parts.push('Control Center no longer modifies <span class="font-mono">app.asar</span> or injects anything into Antigravity. Updating or reinstalling official Antigravity restores the clean stock binary.');
+      } else {
+        parts.push('Control Center no longer modifies <span class="font-mono">app.asar</span> or injects anything into Antigravity. Reinstalling official Antigravity guarantees the clean stock binary.');
       }
-      showToast('Restarting Antigravity IDE...', 'info', 2500);
+      if (dragDaemon) {
+        parts.push('A legacy <span class="font-mono">antigravity-drag-daemon.js</span> script also appears to be running — stop it (and any leftover launcher) so nothing touches the IDE.');
+      }
+      sub.innerHTML = parts.join(' ');
+    }
+
+    function dismissLegacyPatchBanner() {
+      try { localStorage.setItem(LEGACY_PATCH_DISMISS_KEY, '1'); } catch (e) {}
+      const banner = document.getElementById('legacy-patch-banner');
+      if (banner) banner.classList.add('opt-hidden');
+    }
+
+    function updateSafetySettingsUI() {
+      const mode = _quotaPollingMode();
+      const off = mode === 'off';
+
+      const modeSelect = document.getElementById('settings-quota-mode');
+      if (modeSelect && modeSelect.value !== mode) modeSelect.value = mode;
+
+      const modeStatus = document.getElementById('quota-mode-status');
+      if (modeStatus) {
+        modeStatus.innerText = off ? 'Local-Only' : (mode === 'active_auto_5m' ? 'Auto 5m' : 'Manual');
+        modeStatus.style.color = off ? 'var(--amber-text)' : 'var(--sage-text)';
+      }
+
+      const refreshBtn = document.getElementById('btn-refresh');
+      if (refreshBtn) {
+        refreshBtn.disabled = off;
+        refreshBtn.title = off
+          ? 'Local-Only Safe Mode — quota refresh is disabled (0 Google API requests)'
+          : 'Refresh active account quota';
+        refreshBtn.style.opacity = off ? '0.45' : '';
+        refreshBtn.style.cursor = off ? 'not-allowed' : '';
+      }
+      const refreshLabel = document.getElementById('btn-refresh-label');
+      if (refreshLabel) refreshLabel.innerText = off ? 'Local-Only' : 'Refresh';
+
+      const hudEnabled = _floatingHudEnabled();
+      const hudToggle = document.getElementById('settings-floating-hud-toggle');
+      if (hudToggle) hudToggle.checked = hudEnabled;
+      const hudLabel = document.getElementById('floating-hud-status-label');
+      if (hudLabel) {
+        hudLabel.innerText = hudEnabled ? 'ON' : 'OFF';
+        hudLabel.style.color = hudEnabled ? 'var(--sage-text)' : '';
+      }
+    }
+
+    async function updateQuotaPollingMode(val) {
+      const allowed = ['off', 'manual_active', 'active_auto_5m'];
+      const mode = allowed.indexOf(val) === -1 ? 'manual_active' : val;
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ quota_polling_mode: mode })
+        });
+        const d = await res.json();
+        if (d && d.ok) {
+          if (currentState) {
+            currentState.quota_polling_mode = mode;
+            if (d.settings) {
+              currentState.settings = d.settings;
+              currentState.quota_polling_mode = d.settings.quota_polling_mode || mode;
+            }
+          }
+          updateSafetySettingsUI();
+          renderAccounts(true);
+          if (mode === 'off') {
+            showToast('Local-Only Safe Mode enabled — zero Google API requests and no credential reads.', 'success', 4500);
+          } else if (mode === 'active_auto_5m') {
+            showToast('Auto Active enabled — the active account is refreshed every ~5 minutes while this window is open.', 'success', 4500);
+          } else {
+            showToast('Manual Active Only enabled — quotas refresh only when you ask.', 'success', 4500);
+          }
+        } else {
+          throw new Error((d && d.error) || 'unknown error');
+        }
+      } catch (e) {
+        showToast('Failed to save quota refresh mode: ' + e.message, 'error', 4000);
+        updateSafetySettingsUI();
+      }
+    }
+
+    async function toggleFloatingHud(checked) {
+      const val = Boolean(checked);
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enable_floating_hud: val })
+        });
+        const d = await res.json();
+        if (d && d.ok) {
+          if (currentState) {
+            currentState.enable_floating_hud = val;
+            if (d.settings) {
+              currentState.settings = d.settings;
+              if (d.settings.enable_floating_hud !== undefined) {
+                currentState.enable_floating_hud = Boolean(d.settings.enable_floating_hud);
+              }
+            }
+          }
+          updateSafetySettingsUI();
+          showToast(val ? 'Floating Mini-HUD pill enabled.' : 'Floating Mini-HUD pill hidden.', 'success', 3000);
+        } else {
+          throw new Error((d && d.error) || 'unknown error');
+        }
+      } catch (e) {
+        showToast('Failed to save HUD setting: ' + e.message, 'error', 4000);
+        updateSafetySettingsUI();
+      }
+    }
+
+    async function restartAntigravityIde() {
+      showToast('Restarting Antigravity...', 'info', 2500);
       try {
         const res = await fetch('/api/antigravity/restart', { method: 'POST' });
         const d = await res.json();
         if (d && d.ok) {
-          showToast('Antigravity restarted — top-bar indicator will reconnect in a few seconds.', 'success', 4500);
-          await fetchStatus(true);
+          showToast('Antigravity restarted.', 'success', 4000);
+          await fetchStatus(false);
         } else {
           showToast(`Could not restart Antigravity: ${(d && d.error) || 'Unknown error'}`, 'error', 4500);
         }
       } catch (e) {
         showToast('Error restarting Antigravity: ' + e.message, 'error', 4500);
-      } finally {
-        if (btn) {
-          btn.disabled = false;
-          btn.innerText = prevText || 'Restart Antigravity';
-        }
-      }
-    }
-
-    async function dismissRestartBanner() {
-      const banner = document.getElementById('ag-restart-banner');
-      if (banner) banner.classList.add('hidden');
-      try {
-        await fetch('/api/antigravity/dismiss-restart', { method: 'POST' });
-      } catch (_) {}
-    }
-
-    async function toggleAutoRestartOnPatch(enabled) {
-      const val = Boolean(enabled);
-      try {
-        const res = await fetch('/api/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ auto_restart_antigravity_on_patch: val })
-        });
-        const d = await res.json();
-        if (d && d.ok) {
-          if (currentState) currentState.auto_restart_antigravity_on_patch = val;
-          updateAntigravityPatchUI();
-          showToast(
-            val
-              ? 'Auto-restart after Antigravity updates enabled.'
-              : 'Auto-restart disabled — you will see a 1-click restart banner instead.',
-            'success',
-            3500
-          );
-        }
-      } catch (e) {
-        showToast('Failed to save setting: ' + e.message, 'error', 4000);
       }
     }
 
@@ -3730,40 +3922,12 @@ async function loadAnalytics() {
         const d = await res.json();
         if (d.ok) {
           showToast(`Successfully imported profile: <strong>${d.imported}</strong>`, 'success', 5000);
-          await fetchStatus(true);
+          await fetchStatus(false);
         } else {
           showToast(`Import failed: ${d.error || 'Unknown'}`, 'error', 5000);
         }
       } catch (e) {
         showToast('Failed to import profile: ' + e.message, 'error');
-      }
-    }
-
-    async function startEnrollment() {
-      closeEnrollModal();
-      try {
-        const res = await fetch('/api/enroll', {method: 'POST'});
-        const d = await res.json();
-        if (d.ok) {
-          showToast('Sign-in launched in browser. Select your account and authorize.', 'info', 7000);
-          const initialCount = (currentState && currentState.accounts) ? currentState.accounts.length : 0;
-          let attempts = 0;
-          const pollInterval = setInterval(async () => {
-            attempts++;
-            await fetchStatus(true);
-            const currentCount = (currentState && currentState.accounts) ? currentState.accounts.length : 0;
-            if (currentCount > initialCount) {
-              clearInterval(pollInterval);
-              showToast('New Google account connected successfully!', 'success', 6000);
-            } else if (attempts >= 40) {
-              clearInterval(pollInterval);
-            }
-          }, 2500);
-        } else {
-          showToast('Failed to launch enrollment: ' + (d.error || 'Unknown'), 'error');
-        }
-      } catch (e) {
-        showToast('Failed to launch enrollment: ' + e.message, 'error');
       }
     }
 
@@ -4036,7 +4200,8 @@ async function loadAnalytics() {
         if (cached) {
           currentState = JSON.parse(cached);
           renderAccounts();
-          updateAutopilotUI();
+          updateLegacyPatchBanner();
+          updateSafetySettingsUI();
           renderOpenCodeGoAccountCard(
             currentState.opencode_go_usage || null,
             currentState.enable_opencode_tracking !== false

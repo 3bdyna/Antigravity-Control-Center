@@ -1063,7 +1063,8 @@ def get_conversation_metadata():
     metadata = {}
     if os.path.exists(CONVERSATION_SUMMARIES_DB):
         try:
-            with sqlite3.connect(f"file:{CONVERSATION_SUMMARIES_DB}?mode=ro", uri=True) as conn:
+            with sqlite3.connect(f"file:{CONVERSATION_SUMMARIES_DB}?mode=ro", uri=True, timeout=1.5) as conn:
+                conn.execute("PRAGMA query_only=ON;")
                 cur = conn.cursor()
                 cur.execute("SELECT conversation_id, title, preview, agent_name, parent_conversation_id FROM conversation_summaries")
                 rows = cur.fetchall()

@@ -39,16 +39,17 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [InstallDelete]
 ; Clean stale PyInstaller runtime binaries on upgrade. User data lives outside {app} and is never touched.
 Type: filesandordirs; Name: "{app}\_internal"
+; Remove legacy app.asar patcher / CDP drag-daemon companion scripts left by <= 1.4.x installs.
+; Scoped strictly to files directly under {app}; user data outside {app} is never referenced.
+Type: files; Name: "{app}\auto_patch_antigravity.js"
+Type: files; Name: "{app}\antigravity-drag-daemon.js"
+Type: files; Name: "{app}\antigravity_drag_daemon.pyw"
+Type: files; Name: "{app}\run_daemon.vbs"
+Type: files; Name: "{app}\start-drag-daemon.vbs"
 
 [Files]
-; Core PyInstaller application bundle
+; Core PyInstaller application bundle (no external companion scripts are shipped)
 Source: "..\dist\AntigravityControlCenter\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-; Companion runtime scripts expected in {app} by AntigravityAsarWatchdog and drag daemon
-Source: "..\scripts\auto_patch_antigravity.js"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\scripts\antigravity-drag-daemon.js"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\scripts\antigravity_drag_daemon.pyw"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\scripts\run_daemon.vbs"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\scripts\start-drag-daemon.vbs"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Antigravity Control Center"; Filename: "{app}\AntigravityControlCenter.exe"
@@ -109,7 +110,7 @@ function InitializeSetup(): Boolean;
 var
   WaitedMs: Integer;
 begin
-  // Prevent Antigravity top-bar/drag-daemon auto-launchers from respawning the app mid-upgrade
+  // Prevent legacy drag-daemon auto-launchers and stray relaunchers from respawning the app mid-upgrade
   ActiveUpdateLockDir := ExpandConstant('{localappdata}\Programs\AntigravityControlCenter');
   WriteUpdateLock(ActiveUpdateLockDir);
 

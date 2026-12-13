@@ -51,22 +51,26 @@ from switcher import (
     _QUOTA_CACHE,
     _QUOTA_CACHE_TIME,
     CACHE_TTL,
+    ACTIVE_CACHE_TTL,
+    RAPID_SWITCH_WINDOW_SEC,
     save_quota_disk_cache,
     get_saved_accounts,
     get_active_email,
     save_active_credential,
     switch_to_account,
-    reload_language_server,
-    fetch_all_quotas_parallel,
+    sign_out_antigravity,
+    fetch_active_quota,
+    fetch_single_account_quota,
     fetch_quota_summary,
+    get_cached_quotas,
     get_account_meta_info,
     load_account_meta,
     update_account_meta,
     get_account_dir,
-    write_cred_blob,
     atomic_write_text,
-    score_account,
-    evaluate_account_recommendations,
+    build_neutral_account_statuses,
+    get_last_switch_info,
+    detect_legacy_asar_patch,
     clear_session_cache,
     ensure_dirs,
     restart_antigravity,
@@ -75,8 +79,6 @@ from switcher import (
     ACCOUNTS_DIR,
     SWITCHER_DIR,
     ACTIVE_FILE,
-    CLIENT_ID,
-    CLIENT_SECRET
 )
 from token_tracker import (
     BackgroundTokenWatcher,
@@ -160,13 +162,13 @@ def _opencode_go_usage(force_refresh=False, allow_network=True):
         }
 
 PORT = 28795
-AUTOPILOT_RUNNING = False
-AUTOPILOT_STATUS_TEXT = "Disabled (Safe Single-Account Mode)"
 TRAY_MENU_UPDATE_CB = None
+HUD_UPDATE_CB = None
 SHOW_UI_CB = None
 QUIT_DAEMON_CB = None
 TRAY_ICON = None
 TRAY_MENU = None
+FLOATING_HUD = None
 
 MAX_LOG_BYTES = 512 * 1024  # Rotate autopilot.log at 512 KB
 _LOG_LOCK = threading.Lock()
@@ -177,24 +179,46 @@ _SHOW_ACK = threading.Event()
 
 SETTINGS_FILE = os.path.join(SWITCHER_DIR, "settings.json")
 _SETTINGS_LOCK = threading.Lock()
+_ALLOWED_QUOTA_MODES = ("off", "manual_active", "active_auto_5m")
 _DEFAULT_SETTINGS = {
-    "auto_restart_antigravity_on_patch": True,
+    "quota_polling_mode": "manual_active",
+    "enable_floating_hud": True,
+    "hud_x": -1,
+    "hud_y": -1,
     "enable_opencode_tracking": True,
 }
 _SETTINGS_CACHE = None
 
-_PATCH_STATE_LOCK = threading.Lock()
-_PATCH_STATE = {
-    "restart_needed": False,
-    "patched_at": 0.0,
-    "auto_restarted": False,
-    "reason": "",
-    "staged_pending": False,
-}
+# Short-lived in-memory guardrail cache for the read-only legacy patch detector
+_LEGACY_PATCH_TTL_SEC = 60.0
+_LEGACY_PATCH_CACHE = {"value": None, "time": 0.0}
 
-_ASAR_WATCHDOG = None
 
-_AUTO_RESTART_MAX_UPTIME_SEC = 120.0
+def _coerce_setting(key, value):
+    """Validate a single setting value without blanket bool() coercion.
+
+    Guarantees e.g. quota_polling_mode == "off" is never turned into True.
+    """
+    if key == "quota_polling_mode":
+        if isinstance(value, str) and value in _ALLOWED_QUOTA_MODES:
+            return value
+        return _DEFAULT_SETTINGS["quota_polling_mode"]
+    if key in ("hud_x", "hud_y"):
+        try:
+            if isinstance(value, bool):
+                raise ValueError("bool is not a valid coordinate")
+            return int(value)
+        except (TypeError, ValueError):
+            return -1
+    if key in ("enable_floating_hud", "enable_opencode_tracking"):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        if isinstance(value, (int, float)):
+            return bool(value)
+        return bool(_DEFAULT_SETTINGS.get(key, False))
+    return value
 
 
 def load_settings():
@@ -211,7 +235,7 @@ def load_settings():
                 if isinstance(raw, dict):
                     for k in _DEFAULT_SETTINGS:
                         if k in raw:
-                            data[k] = bool(raw[k])
+                            data[k] = _coerce_setting(k, raw[k])
         except Exception:
             pass
         _SETTINGS_CACHE = data
@@ -239,12 +263,12 @@ def update_settings(updates):
                 if isinstance(raw, dict):
                     for k in _DEFAULT_SETTINGS:
                         if k in raw:
-                            current[k] = bool(raw[k])
+                            current[k] = _coerce_setting(k, raw[k])
             except Exception:
                 pass
         for k, v in (updates or {}).items():
             if k in _DEFAULT_SETTINGS:
-                current[k] = bool(v)
+                current[k] = _coerce_setting(k, v)
         _SETTINGS_CACHE = dict(current)
         try:
             ensure_dirs()
@@ -254,116 +278,20 @@ def update_settings(updates):
         return dict(current)
 
 
-def get_patch_state():
-    with _PATCH_STATE_LOCK:
-        return dict(_PATCH_STATE)
-
-
-def set_patch_state(restart_needed=None, patched_at=None, auto_restarted=None, reason=None, staged_pending=None):
-    with _PATCH_STATE_LOCK:
-        if restart_needed is not None:
-            _PATCH_STATE["restart_needed"] = bool(restart_needed)
-        if patched_at is not None:
-            _PATCH_STATE["patched_at"] = float(patched_at)
-        if auto_restarted is not None:
-            _PATCH_STATE["auto_restarted"] = bool(auto_restarted)
-        if reason is not None:
-            _PATCH_STATE["reason"] = str(reason)
-        if staged_pending is not None:
-            _PATCH_STATE["staged_pending"] = bool(staged_pending)
-        return dict(_PATCH_STATE)
-
-
-def _get_antigravity_uptime_sec():
-    """Return uptime in seconds of the oldest running Antigravity.exe process, or None if not running."""
-    if os.name != "nt":
-        return None
+def get_legacy_patch_status():
+    """Read-only legacy app.asar patch fingerprint, cached for 60s (never writes)."""
+    now = time.time()
+    cached = _LEGACY_PATCH_CACHE.get("value")
+    if cached is not None and (now - float(_LEGACY_PATCH_CACHE.get("time") or 0.0)) < _LEGACY_PATCH_TTL_SEC:
+        return cached
     try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        TH32CS_SNAPPROCESS = 0x00000002
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
-
-        class PROCESSENTRY32W(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", ctypes.c_uint32),
-                ("cntUsage", ctypes.c_uint32),
-                ("th32ProcessID", ctypes.c_uint32),
-                ("th32DefaultHeapID", ctypes.c_void_p),
-                ("th32ModuleID", ctypes.c_uint32),
-                ("cntThreads", ctypes.c_uint32),
-                ("th32ParentProcessID", ctypes.c_uint32),
-                ("pcPriClassBase", ctypes.c_long),
-                ("dwFlags", ctypes.c_uint32),
-                ("szExeFile", ctypes.c_wchar * 260),
-            ]
-
-        class FILETIME(ctypes.Structure):
-            _fields_ = [
-                ("dwLowDateTime", ctypes.c_uint32),
-                ("dwHighDateTime", ctypes.c_uint32),
-            ]
-
-        kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
-        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
-        kernel32.Process32FirstW.restype = ctypes.c_int
-        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
-        kernel32.Process32NextW.restype = ctypes.c_int
-        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.GetProcessTimes.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(FILETIME),
-            ctypes.POINTER(FILETIME),
-            ctypes.POINTER(FILETIME),
-            ctypes.POINTER(FILETIME),
-        ]
-        kernel32.GetProcessTimes.restype = ctypes.c_int
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
-
-        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if not snap or snap == INVALID_HANDLE_VALUE:
-            return None
-
-        start_times = []
-        found_any = False
-        try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
-            while ok:
-                if entry.szExeFile.lower() == "antigravity.exe":
-                    found_any = True
-                    h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, entry.th32ProcessID)
-                    if h_proc:
-                        try:
-                            c_time, e_time, k_time, u_time = FILETIME(), FILETIME(), FILETIME(), FILETIME()
-                            if kernel32.GetProcessTimes(
-                                h_proc,
-                                ctypes.byref(c_time),
-                                ctypes.byref(e_time),
-                                ctypes.byref(k_time),
-                                ctypes.byref(u_time),
-                            ):
-                                ft_val = (c_time.dwHighDateTime << 32) | c_time.dwLowDateTime
-                                unix_ts = (ft_val / 10_000_000.0) - 11644473600.0
-                                if unix_ts > 0:
-                                    start_times.append(unix_ts)
-                        finally:
-                            kernel32.CloseHandle(h_proc)
-                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
-        finally:
-            kernel32.CloseHandle(snap)
-
-        if not found_any:
-            return None
-        if not start_times:
-            return 999999.0  # Running, but could not query start time — treat as active session
-        return max(0.0, time.time() - min(start_times))
+        value = detect_legacy_asar_patch()
     except Exception:
-        return None
+        value = {"asar_patched": False, "drag_daemon_running": False, "detected": False}
+    _LEGACY_PATCH_CACHE["value"] = value
+    _LEGACY_PATCH_CACHE["time"] = now
+    return value
+
 
 _UPDATE_LOCK = threading.Lock()
 _UPDATE_CANCEL_EVENT = threading.Event()
@@ -535,7 +463,14 @@ def _reveal_in_explorer(target_path):
 
 
 def broadcast_status_event():
+    """Notify SSE clients plus the native tray/HUD bridge (passive, zero HTTP polling)."""
     broadcast_event("status")
+    cb = HUD_UPDATE_CB
+    if cb is not None:
+        try:
+            cb()
+        except Exception:
+            pass
 
 
 def _rotate_log_if_needed():
@@ -584,487 +519,6 @@ def log_msg(msg):
                 f.write(line + "\n")
     except Exception:
         pass
-
-class AntigravityAsarWatchdog(threading.Thread):
-    """
-    Dedicated thread that continuously watches Antigravity's app.asar.
-    Whenever an official Antigravity auto-update replaces app.asar:
-    - Waits for the official installer to exit and for app.asar writes to settle.
-    - If Antigravity is OPEN: stages and verifies the patched app.asar out-of-band
-      (strictly read-only on live app.asar), then either stops Antigravity -> swaps
-      atomically -> relaunches cleanly (when auto-restart is enabled & idle), or
-      waits for the 1-click Restart button / next Antigravity close.
-    - If Antigravity is CLOSED: stages and atomically swaps app.asar on disk.
-    """
-    def __init__(self, check_interval_sec=3.0, settle_delay_sec=5.0):
-        super().__init__(daemon=True, name="AntigravityAsarWatchdog")
-        self.check_interval_sec = check_interval_sec
-        self.asar_path = os.path.expandvars(r"%LOCALAPPDATA%\Programs\Antigravity\resources\app.asar")
-        self.patch_script = os.path.expandvars(r"%LOCALAPPDATA%\Programs\AntigravityControlCenter\auto_patch_antigravity.js")
-        self.running = True
-        self.last_asar_mtime = None
-        self.last_live_patch_attempt = 0.0
-        self._missing_script_logged = False
-        self._missing_node_logged = False
-        self.settle_delay_sec = settle_delay_sec
-        self._updater_deferred_logged = False
-        self._pending_asar_sig = None
-        self._pending_asar_first_seen = 0.0
-        self._staged_pending = False
-        self._staged_source_sig = None
-
-    def _resolve_patch_script(self):
-        """Return the first existing auto_patch_antigravity.js path or None."""
-        candidates = [self.patch_script]
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            candidates.append(os.path.join(meipass, "scripts", "auto_patch_antigravity.js"))
-        candidates.append(os.path.join(os.path.dirname(sys.executable), "_internal", "scripts", "auto_patch_antigravity.js"))
-        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts", "auto_patch_antigravity.js"))
-        for candidate in candidates:
-            if candidate and os.path.exists(candidate):
-                return candidate
-        return None
-
-    def _resolve_node_exe(self):
-        """Return the first usable Node.js executable path or None."""
-        which_node = shutil.which("node")
-        if which_node:
-            return which_node
-        candidates = [
-            os.path.expandvars(r"%ProgramFiles%\nodejs\node.exe"),
-            os.path.expandvars(r"%ProgramFiles(x86)%\nodejs\node.exe"),
-            os.path.expandvars(r"%LOCALAPPDATA%\Programs\nodejs\node.exe"),
-        ]
-        for candidate in candidates:
-            if candidate and os.path.isfile(candidate):
-                return candidate
-        return None
-
-    def _notify_restart_needed(self, title="Antigravity Updated", body="Top-bar usage indicator was re-patched. Restart Antigravity once to show it."):
-        try:
-            if TRAY_ICON is not None:
-                from PyQt5.QtCore import QMetaObject, Qt, Q_ARG
-                QMetaObject.invokeMethod(
-                    TRAY_ICON,
-                    "showMessage",
-                    Qt.QueuedConnection,
-                    Q_ARG(str, title),
-                    Q_ARG(str, body),
-                )
-        except Exception:
-            pass
-
-    def _get_antigravity_uptime_sec(self):
-        return _get_antigravity_uptime_sec()
-
-    def _is_antigravity_updater_running(self):
-        try:
-            return bool(is_antigravity_updater_running())
-        except Exception:
-            return False
-
-    def _run_patch_script(self, extra_args=None, timeout=60):
-        """Run auto_patch_antigravity.js with the resolved Node.js + script paths."""
-        node_exe = self._resolve_node_exe()
-        script_path = self._resolve_patch_script()
-        if node_exe is None or script_path is None:
-            return None
-        cmd = [node_exe, script_path]
-        if extra_args:
-            cmd.extend(extra_args)
-        creationflags = 0x08000000 if os.name == 'nt' else 0
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, creationflags=creationflags)
-
-    def apply_staged_while_stopped(self):
-        """Apply a staged app.asar patch, but only while Antigravity is fully stopped."""
-        try:
-            if self._get_antigravity_uptime_sec() is not None:
-                return False
-            res = self._run_patch_script(["--apply-staged"], timeout=60)
-            if res is None:
-                return False
-            out = res.stdout or ""
-            if res.returncode == 0 and (
-                "Successfully patched Antigravity app.asar!" in out
-                or "Already patched. Nothing to do." in out
-            ):
-                try:
-                    if os.path.exists(self.asar_path):
-                        self.last_asar_mtime = os.path.getmtime(self.asar_path)
-                except Exception:
-                    pass
-                self._staged_pending = False
-                self._staged_source_sig = None
-                log_msg("[AsarWatchdog] Applied staged app.asar patch cleanly while Antigravity was stopped.")
-                return True
-            err = (res.stderr or res.stdout or "").strip()
-            log_msg(f"[AsarWatchdog] Failed to apply staged app.asar patch ({res.returncode}): {err}")
-            return False
-        except Exception as e:
-            log_msg(f"[AsarWatchdog] Staged patch apply error: {e}")
-            return False
-
-    def _clear_restart_banner_if_restarted(self):
-        state = get_patch_state()
-        if not state.get("restart_needed"):
-            return
-        uptime = self._get_antigravity_uptime_sec()
-        if self._staged_pending and uptime is not None:
-            # The staged patch has not been applied to app.asar yet; keep the banner up.
-            return
-        patched_at = state.get("patched_at", 0.0)
-        if uptime is None or (time.time() - uptime) > (patched_at + 1.0):
-            set_patch_state(restart_needed=False, reason="")
-            LocalApiHandler.cached_status = None
-            broadcast_status_event()
-
-    def run(self):
-        time.sleep(3.0)
-        while self.running:
-            try:
-                self.check_and_patch()
-            except Exception as e:
-                log_msg(f"[AsarWatchdog] Loop error: {e}")
-            time.sleep(self.check_interval_sec)
-
-    def check_and_patch(self):
-        if not os.path.exists(self.asar_path):
-            return
-        script_path = self._resolve_patch_script()
-        if script_path is None:
-            if not self._missing_script_logged:
-                log_msg("[AsarWatchdog] Patch script not found in install dir or bundled fallback; skipping patch.")
-                self._missing_script_logged = True
-            return
-        self._missing_script_logged = False
-        node_exe = self._resolve_node_exe()
-        if node_exe is None:
-            if not self._missing_node_logged:
-                log_msg("[AsarWatchdog] Node.js executable not found on PATH or standard install locations; skipping patch.")
-                self._missing_node_logged = True
-            return
-        self._missing_node_logged = False
-
-        try:
-            # Official Antigravity updater guard: never patch while the installer rewrites app.asar.
-            if self._is_antigravity_updater_running():
-                if not self._updater_deferred_logged:
-                    log_msg("[AsarWatchdog] Official Antigravity installer is running; deferring patch until install completes.")
-                    self._updater_deferred_logged = True
-                self._pending_asar_sig = None
-                return
-            self._updater_deferred_logged = False
-
-            # Apply a pending staged patch automatically as soon as Antigravity closes.
-            if self._staged_pending and self._get_antigravity_uptime_sec() is None:
-                if self.apply_staged_while_stopped():
-                    set_patch_state(
-                        restart_needed=False,
-                        patched_at=time.time(),
-                        auto_restarted=False,
-                        reason="",
-                        staged_pending=False,
-                    )
-                    LocalApiHandler.cached_status = None
-                    broadcast_status_event()
-                    return
-                # Stale staged build (e.g. a newer Antigravity update replaced app.asar): re-stage below.
-                self._staged_pending = False
-                self._staged_source_sig = None
-
-            self._clear_restart_banner_if_restarted()
-
-            stat = os.stat(self.asar_path)
-            mtime = stat.st_mtime
-            sig = (mtime, stat.st_size)
-            if self.last_asar_mtime is not None and mtime == self.last_asar_mtime:
-                return
-
-            now = time.time()
-            is_initial = self.last_asar_mtime is None
-
-            # Post-update file-stability debounce: wait for installers to finish writing.
-            if (not is_initial) and self.settle_delay_sec > 0:
-                if self._pending_asar_sig != sig:
-                    self._pending_asar_sig = sig
-                    self._pending_asar_first_seen = now
-                    if (now - mtime) < self.settle_delay_sec:
-                        return
-                elif (now - mtime) < self.settle_delay_sec and (now - self._pending_asar_first_seen) < self.settle_delay_sec:
-                    return
-
-            # Respect the existing retry cooldown after a failed patch attempt.
-            if self.last_live_patch_attempt > 0 and (now - self.last_live_patch_attempt) < 15.0:
-                return
-            self.last_live_patch_attempt = now
-
-            if not is_initial:
-                log_msg("[AsarWatchdog] Antigravity update detected (app.asar mtime changed)! Applying quota extension...")
-
-            prefix = "[AsarWatchdog] Initial asar check:" if is_initial else "[AsarWatchdog] Quota extension applied cleanly:"
-            uptime_before = self._get_antigravity_uptime_sec()
-            staged_mode = False
-
-            if uptime_before is None:
-                # Antigravity is closed: default mode stages + atomically applies while stopped.
-                res = self._run_patch_script(timeout=60)
-                if res is None:
-                    return
-                if res.returncode != 0:
-                    err = (res.stderr or res.stdout or "").strip()
-                    log_msg(f"[AsarWatchdog] Patch script error ({res.returncode}): {err}")
-                    return
-                out = (res.stdout or "").strip()
-                log_msg(f"{prefix} {out}")
-                self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
-                self._pending_asar_sig = None
-                if "Successfully patched Antigravity app.asar!" in out:
-                    set_patch_state(
-                        restart_needed=False,
-                        patched_at=time.time(),
-                        auto_restarted=False,
-                        reason="",
-                        staged_pending=False,
-                    )
-                    return
-                if "staged patch safely" in out:
-                    # Antigravity opened while the script ran; treat it as a safe staged patch.
-                    staged_mode = True
-                else:
-                    return
-            else:
-                # Antigravity is running: stage only (100% read-only on the live app.asar).
-                res = self._run_patch_script(["--stage"], timeout=60)
-                if res is None:
-                    return
-                if res.returncode != 0:
-                    err = (res.stderr or res.stdout or "").strip()
-                    log_msg(f"[AsarWatchdog] Patch script error ({res.returncode}): {err}")
-                    return
-                out = (res.stdout or "").strip()
-                log_msg(f"{prefix} {out}")
-                self._pending_asar_sig = None
-                if "Already patched. Nothing to do." in out:
-                    self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
-                    self._staged_pending = False
-                    return
-                if (
-                    "Successfully staged patched Antigravity app.asar!" in out
-                    or "Staged patch already ready." in out
-                    or "Successfully patched Antigravity app.asar!" in out
-                ):
-                    staged_mode = ("Successfully staged" in out) or ("Staged patch already ready" in out)
-                else:
-                    return
-
-            patched_at = time.time()
-            uptime = self._get_antigravity_uptime_sec()
-            if uptime is None:
-                # Antigravity closed while staging: apply the staged patch immediately.
-                if staged_mode:
-                    self.apply_staged_while_stopped()
-                self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
-                set_patch_state(
-                    restart_needed=False,
-                    patched_at=patched_at,
-                    auto_restarted=False,
-                    reason="",
-                    staged_pending=False,
-                )
-                return
-
-            auto_enabled = bool(get_setting("auto_restart_antigravity_on_patch", True))
-            recently_started = uptime <= _AUTO_RESTART_MAX_UPTIME_SEC
-            ai_busy = False
-            try:
-                ai_busy = bool(is_ai_generating())
-            except Exception:
-                ai_busy = False
-
-            if (
-                auto_enabled
-                and (not is_initial)
-                and recently_started
-                and (not ai_busy)
-                and (not self._is_antigravity_updater_running())
-            ):
-                log_msg(f"[AsarWatchdog] Auto-restarting Antigravity (uptime {uptime:.0f}s) to apply staged patch and reconnect top-bar indicator...")
-                apply_ok = [not staged_mode]
-
-                def _swap():
-                    apply_ok[0] = bool(self.apply_staged_while_stopped())
-
-                restarted = restart_antigravity(before_relaunch=_swap if staged_mode else None)
-                if restarted and apply_ok[0]:
-                    self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
-                    self._staged_pending = False
-                    set_patch_state(
-                        restart_needed=False,
-                        patched_at=patched_at,
-                        auto_restarted=True,
-                        reason="",
-                        staged_pending=False,
-                    )
-                    LocalApiHandler.cached_status = None
-                    broadcast_status_event()
-                    self._notify_restart_needed(
-                        title="Antigravity Reconnected",
-                        body="Top-bar indicator patch was applied cleanly and Antigravity was relaunched.",
-                    )
-                    return
-                log_msg("[AsarWatchdog] Auto-restart or staged swap did not complete; showing manual restart banner.")
-
-            # Manual restart needed: never loop re-staging the same app.asar.
-            self.last_asar_mtime = os.path.getmtime(self.asar_path) if os.path.exists(self.asar_path) else mtime
-            self._staged_pending = staged_mode
-            self._staged_source_sig = sig if staged_mode else None
-
-            if ai_busy:
-                reason = "ai_busy"
-            elif auto_enabled and (not is_initial) and (not recently_started):
-                reason = "session_active"
-            else:
-                reason = "manual"
-
-            set_patch_state(
-                restart_needed=True,
-                patched_at=patched_at,
-                auto_restarted=False,
-                reason=reason,
-                staged_pending=staged_mode,
-            )
-            LocalApiHandler.cached_status = None
-            broadcast_status_event()
-            self._notify_restart_needed(
-                title="Antigravity Updated",
-                body="Top-bar usage indicator patch is staged safely. Restart Antigravity once to apply it.",
-            )
-        except Exception as e:
-            log_msg(f"[AsarWatchdog] Verification error: {e}")
-
-    def stop(self):
-        self.running = False
-
-class OAuthCallbackHandler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        pass
-
-    def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        if not parsed.path.startswith("/callback"):
-            self.send_response(404)
-            self.end_headers()
-            return
-
-        qs = urllib.parse.parse_qs(parsed.query)
-        code = qs.get("code", [""])[0]
-        returned_state = qs.get("state", [""])[0]
-        expected_state = getattr(self.server, "expected_state", "")
-
-        if not code or (expected_state and returned_state != expected_state):
-            self.send_response(400)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"<html><body style='background:#0e0e11;color:#f87171;font-family:sans-serif;padding:40px;text-align:center;'><h2>Authentication Failed</h2><p>Invalid authorization code or state. Please try again.</p></body></html>")
-            return
-
-        try:
-            redirect_uri = getattr(self.server, "redirect_uri", "")
-            post_fields = {
-                "client_id": CLIENT_ID,
-                "client_secret": CLIENT_SECRET,
-                "code": code,
-                "grant_type": "authorization_code",
-                "redirect_uri": redirect_uri
-            }
-            req_data = urllib.parse.urlencode(post_fields).encode("utf-8")
-            req = urllib.request.Request(
-                "https://oauth2.googleapis.com/token",
-                data=req_data,
-                headers={"Content-Type": "application/x-www-form-urlencoded"}
-            )
-            with urllib.request.urlopen(req, timeout=12) as r:
-                tokens = json.loads(r.read().decode("utf-8"))
-
-            access_token = tokens.get("access_token", "")
-            if not access_token:
-                raise ValueError("No access token in response from Google")
-
-            u_req = urllib.request.Request(
-                "https://www.googleapis.com/oauth2/v2/userinfo",
-                headers={"Authorization": f"Bearer {access_token}"}
-            )
-            with urllib.request.urlopen(u_req, timeout=10) as u_res:
-                user_info = json.loads(u_res.read().decode("utf-8"))
-
-            email = user_info.get("email", "").strip()
-            if not email:
-                raise ValueError("No email returned from Google userinfo")
-
-            acc_dir = get_account_dir(email)
-            if not acc_dir:
-                raise ValueError("Invalid email returned from Google userinfo")
-            os.makedirs(acc_dir, exist_ok=True)
-
-            cred_obj = {
-                "auth_method": "consumer",
-                "id_token": tokens.get("id_token", ""),
-                "token": {
-                    "access_token": access_token,
-                    "token_type": tokens.get("token_type", "Bearer"),
-                    "refresh_token": tokens.get("refresh_token", ""),
-                    "expires_in": tokens.get("expires_in", 3600),
-                    "expiry": datetime.fromtimestamp(time.time() + tokens.get("expires_in", 3600), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-                }
-            }
-
-            write_cred_blob(os.path.join(acc_dir, "cred.bin"), json.dumps(cred_obj).encode("utf-8"))
-            atomic_write_text(
-                os.path.join(acc_dir, "meta.json"),
-                json.dumps({
-                    "email": email,
-                    "user_name": email,
-                    "google_account": email,
-                    "updated": datetime.now().isoformat()
-                }, indent=2)
-            )
-
-            LocalApiHandler.cached_status = None
-            broadcast_status_event()
-            log_msg(f"Successfully enrolled Google account via loopback OAuth: {email}")
-
-            html_success = f"""<!DOCTYPE html>
-<html>
-<head><title>Account Linked</title></head>
-<body style="background:#0e0e11;color:#fff;font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
-  <div style="background:#15161e;padding:40px;border-radius:16px;border:1px solid #334155;text-align:center;max-width:440px;box-shadow:0 20px 40px rgba(0,0,0,0.5);">
-    <div style="width:48px;height:48px;background:rgba(16,185,129,0.15);border:1px solid rgba(16,185,129,0.3);border-radius:50%;display:flex;align-items:center;justify-content:center;margin:0 auto 16px auto;">
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-    </div>
-    <h2 style="color:#ffffff;margin:0 0 8px 0;font-size:20px;font-weight:600;">Account Connected!</h2>
-    <p style="color:#94a3b8;font-size:13px;line-height:1.5;margin:0 0 20px 0;">Successfully linked <strong style="color:#38bdf8;">{email}</strong> to Antigravity Control Center with dedicated quota.</p>
-    <div style="padding:10px;background:#1e293b;border-radius:8px;font-size:12px;color:#94a3b8;font-family:monospace;">
-      You can close this tab and return to the Control Center.
-    </div>
-  </div>
-</body>
-</html>"""
-
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(html_success.encode("utf-8"))
-
-        except Exception as e:
-            log_msg(f"OAuth token exchange error: {e}")
-            self.send_response(500)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(f"<html><body style='background:#0e0e11;color:#f87171;font-family:sans-serif;padding:40px;text-align:center;'><h2>Authentication Failed</h2><p>{e}</p></body></html>".encode("utf-8"))
-
-        finally:
-            threading.Thread(target=lambda: (time.sleep(1.0), self.server.shutdown()), daemon=True).start()
 
 _IS_REFRESHING_BG = False
 _OC_USAGE_REFRESHING = False
@@ -1276,22 +730,45 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/refresh-quotas":
+            mode = get_setting("quota_polling_mode", "manual_active")
+            if mode == "off":
+                self.send_json({
+                    "ok": False,
+                    "mode": "off",
+                    "error": "Local-Only Safe Mode is active. Change Quota Refresh Mode in Settings to refresh quotas.",
+                })
+                return
+
             force = qs.get("force", ["1"])[0] == "1"
-            accounts = get_saved_accounts()
-            quotas = fetch_all_quotas_parallel(accounts, force_refresh=force)
+            target_email = (qs.get("email", [""])[0] or "").strip()
+            if target_email:
+                if target_email not in get_saved_accounts(allow_cred_read=True):
+                    self.send_json({"ok": False, "error": "Account not found"}, status_code=404)
+                    return
+                fetch_single_account_quota(target_email, force_refresh=force)
+            else:
+                active = get_active_email(allow_cred_read=True)
+                if active and active != "default":
+                    fetch_active_quota(active, force_refresh=force)
+
+            accounts = get_saved_accounts(allow_cred_read=True)
+            quotas = get_cached_quotas(accounts, include_meta=True)
+            if not isinstance(quotas, dict):
+                quotas = {}
             user_meta = load_account_meta()
             for acc in accounts:
-                if acc in quotas and isinstance(quotas[acc], dict):
-                    quotas[acc]["account_meta"] = user_meta.get(acc, {})
-            active = get_active_email()
-            rec_data = evaluate_account_recommendations(active, accounts, quotas)
+                if not isinstance(quotas.get(acc), dict):
+                    quotas[acc] = {}
+                quotas[acc]["account_meta"] = user_meta.get(acc, {})
+            statuses = build_neutral_account_statuses(get_active_email(allow_cred_read=True), accounts).get("details", {})
             oc_go = {"available": False, "detected": False, "enabled": False}
             if _opencode_enabled():
                 oc_go = _opencode_go_usage(force_refresh=True, allow_network=True)
+            LocalApiHandler.cached_status = None
             self.send_json({
+                "ok": True,
                 "quotas": quotas,
-                "best": rec_data.get("best", active),
-                "recommendations": rec_data.get("details", {}),
+                "statuses": statuses,
                 "opencode_go_usage": oc_go,
             })
             return
@@ -1656,13 +1133,24 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             if not email:
                 self.send_json({"ok": False, "error": "Missing email"})
                 return
-            restart_ide = post_data.get("restart", True)
+            # Credentials are never hot-swapped under a running IDE.
+            restart_ide = True
             force_switch = bool(post_data.get("force", False))
-            if restart_ide and not force_switch and is_ai_generating():
+            if not force_switch and is_ai_generating():
                 self.send_json({
                     "ok": False,
                     "ai_generating": True,
                     "error": "Antigravity AI is currently generating a response. Confirm to force switch."
+                })
+                return
+            last_sw = get_last_switch_info()
+            last_switch_at = float(last_sw.get("last_switch_at", 0) or 0)
+            if not force_switch and last_switch_at > 0 and (time.time() - last_switch_at) < RAPID_SWITCH_WINDOW_SEC:
+                self.send_json({
+                    "ok": False,
+                    "rapid_switch": True,
+                    "seconds_since_last": int(time.time() - last_switch_at),
+                    "error": "You switched accounts recently. Confirm to switch again.",
                 })
                 return
             log_msg(f"Manual switch request to: {email} (restart Antigravity IDE: {restart_ide})")
@@ -1671,7 +1159,6 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                 log_msg(f"Switched successfully to: {email} (IDE restarted: {res.get('restarted')})")
                 LocalApiHandler.cached_status = None
                 broadcast_status_event()
-                global TRAY_MENU_UPDATE_CB
                 if TRAY_MENU_UPDATE_CB:
                     try:
                         TRAY_MENU_UPDATE_CB()
@@ -1680,10 +1167,31 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             self.send_json(res)
             return
 
-        if path == "/api/toggle-autopilot":
-            global AUTOPILOT_RUNNING
-            AUTOPILOT_RUNNING = False
-            self.send_json({"ok": False, "autopilot": False, "message": "AutoPilot account switching has been permanently disabled for Google account safety."})
+        if path == "/api/sign-out":
+            force_signout = bool(post_data.get("force", False))
+            if not force_signout and is_ai_generating():
+                self.send_json({
+                    "ok": False,
+                    "ai_generating": True,
+                    "error": "Antigravity AI is currently generating a response. Confirm to sign out anyway.",
+                })
+                return
+            log_msg("Clean sign-out of the official Antigravity session requested.")
+            try:
+                res = sign_out_antigravity(relaunch=True)
+            except Exception as e:
+                log_msg(f"Sign-out failed: {e}")
+                self.send_json({"ok": False, "error": str(e)}, status_code=500)
+                return
+            if res.get("ok"):
+                LocalApiHandler.cached_status = None
+                broadcast_status_event()
+                if TRAY_MENU_UPDATE_CB:
+                    try:
+                        TRAY_MENU_UPDATE_CB()
+                    except Exception:
+                        pass
+            self.send_json(res)
             return
 
         if path == "/api/delete":
@@ -1691,7 +1199,8 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             if not email:
                 self.send_json({"ok": False, "error": "Missing account email"}, status_code=400)
                 return
-            if email == get_active_email():
+            allow_cred = get_setting("quota_polling_mode", "manual_active") != "off"
+            if email == get_active_email(allow_cred_read=allow_cred):
                 self.send_json({"ok": False, "error": "Cannot remove the currently active account. Switch accounts first."}, status_code=400)
                 return
             target_dir = get_account_dir(email)
@@ -1743,33 +1252,17 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                 return
             ok = False
             try:
-                before_relaunch = None
-                if _ASAR_WATCHDOG is not None and getattr(_ASAR_WATCHDOG, "_staged_pending", False):
-                    before_relaunch = _ASAR_WATCHDOG.apply_staged_while_stopped
-                ok = bool(restart_antigravity(before_relaunch=before_relaunch))
+                ok = bool(restart_antigravity())
             except Exception as e:
                 log_msg(f"Failed to restart Antigravity IDE: {e}")
                 self.send_json({"ok": False, "error": str(e)}, status_code=500)
                 return
             if ok:
-                still_staged = bool(_ASAR_WATCHDOG is not None and getattr(_ASAR_WATCHDOG, "_staged_pending", False))
-                if still_staged:
-                    log_msg("Antigravity restarted, but staged app.asar patch was not applied yet; keeping restart banner.")
-                    set_patch_state(restart_needed=True, reason="manual", staged_pending=True)
-                else:
-                    set_patch_state(restart_needed=False, reason="", staged_pending=False)
                 LocalApiHandler.cached_status = None
                 broadcast_status_event()
-                self.send_json({"ok": True, "staged_pending": still_staged})
+                self.send_json({"ok": True})
             else:
                 self.send_json({"ok": False, "error": "Antigravity executable not found."}, status_code=404)
-            return
-
-        if path == "/api/antigravity/dismiss-restart":
-            set_patch_state(restart_needed=False, reason="")
-            LocalApiHandler.cached_status = None
-            broadcast_status_event()
-            self.send_json({"ok": True})
             return
 
         if path == "/api/settings":
@@ -1780,13 +1273,24 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             if changed_keys:
                 log_msg(f"Updated settings: {changed_keys}")
             LocalApiHandler.cached_status = None
+            if HUD_UPDATE_CB:
+                try:
+                    HUD_UPDATE_CB()
+                except Exception:
+                    pass
+            if TRAY_MENU_UPDATE_CB:
+                try:
+                    TRAY_MENU_UPDATE_CB()
+                except Exception:
+                    pass
             broadcast_status_event()
             self.send_json({"ok": True, "settings": new_settings})
             return
 
         if path == "/api/account-meta":
             email = (post_data.get("email") or "").strip()
-            if not email or email not in get_saved_accounts():
+            allow_cred = get_setting("quota_polling_mode", "manual_active") != "off"
+            if not email or email not in get_saved_accounts(allow_cred_read=allow_cred):
                 self.send_json({"error": "Account not found"}, status_code=404)
                 return
             try:
@@ -1803,51 +1307,6 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             LocalApiHandler.cached_status = None
             broadcast_status_event()
             self.send_json({"ok": True, "account_meta": updated})
-            return
-
-        if path == "/api/enroll":
-            log_msg("Initiating Google OAuth loopback enrollment...")
-            try:
-                import random
-                import secrets
-                import webbrowser
-
-                port = random.randint(19876, 19999)
-                server = socketserver.TCPServer(("127.0.0.1", port), OAuthCallbackHandler)
-                server.allow_reuse_address = True
-
-                state = secrets.token_hex(16)
-                redirect_uri = f"http://127.0.0.1:{port}/callback"
-                server.expected_state = state
-                server.redirect_uri = redirect_uri
-
-                scopes = [
-                    "https://www.googleapis.com/auth/cloud-platform",
-                    "https://www.googleapis.com/auth/userinfo.email",
-                    "https://www.googleapis.com/auth/userinfo.profile",
-                    "https://www.googleapis.com/auth/cclog",
-                    "https://www.googleapis.com/auth/experimentsandconfigs"
-                ]
-
-                auth_params = {
-                    "client_id": CLIENT_ID,
-                    "redirect_uri": redirect_uri,
-                    "response_type": "code",
-                    "scope": " ".join(scopes),
-                    "access_type": "offline",
-                    "prompt": "consent",
-                    "state": state
-                }
-                oauth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(auth_params)
-
-                t = threading.Thread(target=server.serve_forever, daemon=True)
-                t.start()
-                threading.Timer(120.0, lambda: server.shutdown()).start()
-
-                webbrowser.open(oauth_url)
-                self.send_json({"ok": True, "message": "Browser opened for Google OAuth loopback login"})
-            except Exception as e:
-                self.send_json({"ok": False, "error": str(e)})
             return
 
         if path == "/api/import-active":
@@ -1958,55 +1417,55 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def build_status_payload(self, force_refresh=False):
-        global _OC_USAGE_REFRESHING
+        """Build the status payload strictly from local caches.
+
+        Never fires synchronous or parallel Google HTTP calls: uncached or stale
+        accounts simply return cached/empty quota data immediately.
+        """
+        global _IS_REFRESHING_BG, _OC_USAGE_REFRESHING
         now = time.time()
         if not force_refresh and LocalApiHandler.cached_status and (now - LocalApiHandler.last_status_fetch < 3.0):
             return LocalApiHandler.cached_status
 
-        active = get_active_email()
-        accounts = get_saved_accounts()
+        mode = get_setting("quota_polling_mode", "manual_active")
+        allow_cred = (mode != "off")
 
-        # Instant zero-latency load: serve memory/disk quota cache immediately if available
-        with _QUOTA_LOCK:
-            all_cached = bool(accounts) and all(acc in _QUOTA_CACHE for acc in accounts)
-            if not force_refresh and all_cached:
-                quotas = {acc: dict(_QUOTA_CACHE[acc]) for acc in accounts}
-                needs_bg_refresh = any(now - _QUOTA_CACHE_TIME.get(acc, 0) > CACHE_TTL for acc in accounts)
-            else:
-                quotas = None
-                needs_bg_refresh = False
+        active = get_active_email(allow_cred_read=allow_cred)
+        accounts = get_saved_accounts(allow_cred_read=allow_cred)
 
-        if quotas is not None:
-            # Asynchronously refresh in background thread if expired without blocking HTTP UI response
-            if needs_bg_refresh:
-                global _IS_REFRESHING_BG
-                if not _IS_REFRESHING_BG:
-                    _IS_REFRESHING_BG = True
-                    def _bg_fetch():
-                        global _IS_REFRESHING_BG
-                        try:
-                            fetch_all_quotas_parallel(accounts, force_refresh=True)
-                            LocalApiHandler.cached_status = None
-                            broadcast_status_event()
-                        finally:
-                            _IS_REFRESHING_BG = False
-                    threading.Thread(target=_bg_fetch, daemon=True).start()
-        else:
-            quotas = fetch_all_quotas_parallel(accounts, force_refresh=force_refresh)
-
-        meta_info = get_account_meta_info(accounts)
+        # Pure local read (memory + quotas_cache.json). Zero network calls.
+        quotas = get_cached_quotas(accounts, include_meta=True)
+        if not isinstance(quotas, dict):
+            quotas = {}
         user_meta = load_account_meta()
         for acc in accounts:
-            if acc in quotas and isinstance(quotas[acc], dict):
-                m = meta_info.get(acc, {})
-                quotas[acc]["google_account"] = m.get("google_account", acc)
-                quotas[acc]["is_duplicate"] = m.get("is_duplicate", False)
-                quotas[acc]["duplicate_of"] = m.get("duplicate_of", None)
-                quotas[acc]["account_meta"] = user_meta.get(acc, {})
+            if not isinstance(quotas.get(acc), dict):
+                quotas[acc] = {}
+            quotas[acc]["account_meta"] = user_meta.get(acc, {})
 
-        rec_data = evaluate_account_recommendations(active, accounts, quotas)
-        best_acc = rec_data.get("best", active)
-        recs_details = rec_data.get("details", {})
+        # Opt-in 5-minute ACTIVE-account-only background refresh (single account, never a fan-out).
+        if (mode == "active_auto_5m"
+                and _UI_SSE_CLIENTS
+                and active
+                and active != "default"
+                and (now - _QUOTA_CACHE_TIME.get(active, 0) > ACTIVE_CACHE_TTL)
+                and not _IS_REFRESHING_BG):
+            _IS_REFRESHING_BG = True
+
+            def _bg_active_refresh(bg_active=active):
+                global _IS_REFRESHING_BG
+                try:
+                    fetch_active_quota(bg_active, force_refresh=False)
+                    LocalApiHandler.cached_status = None
+                    broadcast_status_event()
+                except Exception as e:
+                    log_msg(f"[Quota] Active-account refresh failed: {e}")
+                finally:
+                    _IS_REFRESHING_BG = False
+
+            threading.Thread(target=_bg_active_refresh, daemon=True, name="ActiveQuotaRefresh").start()
+
+        statuses = build_neutral_account_statuses(active, accounts).get("details", {})
 
         logs = read_recent_logs(max_lines=30)
 
@@ -2019,26 +1478,24 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             pass
 
-        patch_state = get_patch_state()
+        oc_enabled = get_setting("enable_opencode_tracking", True)
         oc_go = _opencode_go_usage(force_refresh=False, allow_network=False)
         payload = {
             "active": active,
             "accounts": accounts,
             "quotas": quotas,
-            "best": best_acc,
-            "recommendations": recs_details,
-            "autopilot": AUTOPILOT_RUNNING,
-            "autopilot_status": AUTOPILOT_STATUS_TEXT if AUTOPILOT_RUNNING else "OFF",
+            "statuses": statuses,
             "logs": logs,
             "burn_rate": burn_rate_val,
             "tokens_per_sec": burn_rate_sec,
-            "antigravity_restart_needed": patch_state.get("restart_needed", False),
-            "antigravity_patch_reason": patch_state.get("reason", ""),
-            "antigravity_patch_staged": patch_state.get("staged_pending", False),
-            "auto_restart_antigravity_on_patch": get_setting("auto_restart_antigravity_on_patch", True),
-            "enable_opencode_tracking": get_setting("enable_opencode_tracking", True),
-            "opencode": _opencode_status(enabled=get_setting("enable_opencode_tracking", True)),
+            "quota_polling_mode": mode,
+            "enable_floating_hud": get_setting("enable_floating_hud", True),
+            "enable_opencode_tracking": oc_enabled,
+            "opencode": _opencode_status(enabled=oc_enabled),
             "opencode_go_usage": oc_go,
+            "legacy_patch": get_legacy_patch_status(),
+            "last_switch": get_last_switch_info(),
+            "settings": load_settings(),
         }
         LocalApiHandler.cached_status = payload
         LocalApiHandler.last_status_fetch = now
@@ -2366,7 +1823,7 @@ def _resolve_icon_path():
 def run_daemon():
     """
     Lightweight Chromium-free background daemon:
-    HTTP API (:28795) + BackgroundTokenWatcher + AntigravityAsarWatchdog + PyQt5 System Tray.
+    HTTP API (:28795) + BackgroundTokenWatcher + PyQt5 System Tray + native FloatingHudPill.
     Never imports QtWebEngineWidgets, keeping tray RAM around ~20-30 MB.
     """
     try:
@@ -2377,7 +1834,6 @@ def run_daemon():
 
 
 def _run_daemon_inner():
-    global _ASAR_WATCHDOG
     if not acquire_daemon_mutex():
         return
     ensure_dirs()
@@ -2396,11 +1852,9 @@ def _run_daemon_inner():
         server_thread = threading.Thread(target=run_server, args=(bound_server,), daemon=True)
         server_thread.start()
 
-    # Start background workers
+    # Start background workers (zero Google HTTP calls, zero credential reads on boot)
     def init_background_workers():
-        global _ASAR_WATCHDOG
         try:
-            save_active_credential()
             init_db()
         except Exception:
             pass
@@ -2425,10 +1879,6 @@ def _run_daemon_inner():
         )
         token_watcher.start()
 
-        asar_watchdog = AntigravityAsarWatchdog(check_interval_sec=3.0)
-        _ASAR_WATCHDOG = asar_watchdog
-        asar_watchdog.start()
-
         def _prewarm_analytics_caches():
             try:
                 get_agy_fast_stats()
@@ -2446,17 +1896,6 @@ def _run_daemon_inner():
 
         threading.Thread(target=_prewarm_analytics_caches, daemon=True, name="AnalyticsCachePrewarm").start()
 
-        global AUTOPILOT_RUNNING
-        AUTOPILOT_RUNNING = False
-
-        try:
-            accs = get_saved_accounts()
-            fetch_all_quotas_parallel(accs, force_refresh=True)
-            LocalApiHandler.cached_status = None
-            broadcast_status_event()
-        except Exception:
-            pass
-
         try:
             cleanup_old_installers()
         except Exception:
@@ -2473,12 +1912,20 @@ def _run_daemon_inner():
 
     threading.Thread(target=init_background_workers, daemon=True).start()
 
-    # Lightweight PyQt5 System Tray ONLY (NO QtWebEngine imported or loaded)
-    from PyQt5.QtWidgets import QApplication, QSystemTrayIcon, QMenu
-    from PyQt5.QtCore import QObject, QTimer, pyqtSignal
+    # Lightweight PyQt5 System Tray + native FloatingHudPill ONLY (NO QtWebEngine imported or loaded)
+    from PyQt5.QtWidgets import (
+        QApplication,
+        QSystemTrayIcon,
+        QMenu,
+        QWidget,
+        QLabel,
+        QPushButton,
+        QHBoxLayout,
+    )
+    from PyQt5.QtCore import QObject, QTimer, Qt, pyqtSignal
     from PyQt5.QtGui import QIcon
 
-    global TRAY_ICON, TRAY_MENU, TRAY_MENU_UPDATE_CB, SHOW_UI_CB, QUIT_DAEMON_CB
+    global TRAY_ICON, TRAY_MENU, TRAY_MENU_UPDATE_CB, SHOW_UI_CB, QUIT_DAEMON_CB, HUD_UPDATE_CB, FLOATING_HUD
     app = QApplication([sys.argv[0]])
     app.setQuitOnLastWindowClosed(False)
 
@@ -2492,6 +1939,267 @@ def _run_daemon_inner():
     TRAY_ICON.setToolTip("Antigravity Control Center")
 
     TRAY_MENU = QMenu()
+
+    def _notify(title, body):
+        """Non-blocking tray balloon message (safe from any thread via Qt invoke)."""
+        try:
+            if TRAY_ICON is not None:
+                from PyQt5.QtCore import QMetaObject, Q_ARG
+                QMetaObject.invokeMethod(
+                    TRAY_ICON,
+                    "showMessage",
+                    Qt.QueuedConnection,
+                    Q_ARG(str, title),
+                    Q_ARG(str, body),
+                )
+        except Exception:
+            pass
+
+    HUD_QSS = """
+    QWidget#hudPill {
+        background-color: #141517;
+        border: 1px solid #2c2f34;
+        border-radius: 4px;
+    }
+    QLabel#hudDot { color: #71717a; font-size: 11px; }
+    QLabel#hudAccount { color: #f4f4f5; font-size: 10px; font-weight: 600; }
+    QLabel#hudMetric { color: #a1a1aa; font-size: 10px; }
+    QLabel#hudBurn { color: #38bdf8; font-size: 10px; }
+    QPushButton#hudControl {
+        color: #e4e4e7;
+        background-color: #1f2125;
+        border: 1px solid #2c2f34;
+        border-radius: 3px;
+        padding: 1px 7px;
+        font-size: 9px;
+    }
+    QPushButton#hudControl:hover { background-color: #27292e; }
+    QPushButton#hudHide {
+        color: #71717a;
+        background: transparent;
+        border: none;
+        font-size: 11px;
+        padding: 0px 2px;
+    }
+    QPushButton#hudHide:hover { color: #f87171; }
+    """
+
+    class FloatingHudPill(QWidget):
+        """Compact frameless always-on-top mini-HUD (pure Qt widgets, zero Chromium)."""
+
+        def __init__(self):
+            super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+            self.setObjectName("hudPill")
+            self.setWindowTitle("Antigravity Mini-HUD")
+            self.setAttribute(Qt.WA_StyledBackground, True)
+            self.setStyleSheet(HUD_QSS)
+            self.setToolTip("Antigravity Control Center")
+            self._drag_offset = None
+            self._positioned = False
+
+            row = QHBoxLayout(self)
+            row.setContentsMargins(7, 3, 5, 3)
+            row.setSpacing(6)
+
+            self.dot = QLabel("\u25cf")
+            self.dot.setObjectName("hudDot")
+            self.account_lbl = QLabel("--")
+            self.account_lbl.setObjectName("hudAccount")
+            self.gemini_lbl = QLabel("G --%")
+            self.gemini_lbl.setObjectName("hudMetric")
+            self.claude_lbl = QLabel("C --%")
+            self.claude_lbl.setObjectName("hudMetric")
+            self.burn_lbl = QLabel("0.0 tok/s")
+            self.burn_lbl.setObjectName("hudBurn")
+
+            self.control_btn = QPushButton("Control")
+            self.control_btn.setObjectName("hudControl")
+            self.control_btn.setCursor(Qt.PointingHandCursor)
+            self.control_btn.setToolTip("Open the Control Center window")
+            self.control_btn.clicked.connect(lambda: open_or_restore_ui())
+
+            self.hide_btn = QPushButton("\u00d7")
+            self.hide_btn.setObjectName("hudHide")
+            self.hide_btn.setCursor(Qt.PointingHandCursor)
+            self.hide_btn.setToolTip("Hide the mini-HUD")
+            self.hide_btn.setFixedWidth(16)
+            self.hide_btn.clicked.connect(self.hide_via_setting)
+
+            for widget in (self.dot, self.account_lbl, self.gemini_lbl, self.claude_lbl, self.burn_lbl):
+                row.addWidget(widget)
+            row.addWidget(self.control_btn)
+            row.addWidget(self.hide_btn)
+            self.adjustSize()
+
+        # ---- drag anywhere on the pill background ------------------------
+        def mousePressEvent(self, event):
+            if event.button() == Qt.LeftButton:
+                self._drag_offset = event.globalPos() - self.frameGeometry().topLeft()
+                event.accept()
+                return
+            super().mousePressEvent(event)
+
+        def mouseMoveEvent(self, event):
+            if self._drag_offset is not None and (event.buttons() & Qt.LeftButton):
+                self.move(event.globalPos() - self._drag_offset)
+                event.accept()
+                return
+            super().mouseMoveEvent(event)
+
+        def mouseReleaseEvent(self, event):
+            if self._drag_offset is not None and event.button() == Qt.LeftButton:
+                self._drag_offset = None
+                try:
+                    update_settings({"hud_x": int(self.x()), "hud_y": int(self.y())})
+                except Exception:
+                    pass
+                event.accept()
+                return
+            super().mouseReleaseEvent(event)
+
+        def restore_position(self):
+            """Restore the persisted top-left corner, clamped to the available desktop."""
+            try:
+                screen = QApplication.desktop().availableGeometry()
+            except Exception:
+                screen = None
+            try:
+                x = int(get_setting("hud_x", -1))
+                y = int(get_setting("hud_y", -1))
+            except Exception:
+                x, y = -1, -1
+            width = max(self.width(), 170)
+            height = max(self.height(), 22)
+            if screen is not None:
+                if x < 0 or y < 0:
+                    x = screen.right() - width - 18
+                    y = screen.top() + 14
+                x = max(screen.left(), min(int(x), screen.right() - width))
+                y = max(screen.top(), min(int(y), screen.bottom() - height))
+            else:
+                if x < 0:
+                    x = 20
+                if y < 0:
+                    y = 20
+            self.move(int(x), int(y))
+            self._positioned = True
+
+        @staticmethod
+        def _short_handle(email):
+            if not email or email == "default":
+                return "Not signed in"
+            name = str(email).split("@")[0]
+            if len(name) > 16:
+                name = name[:15] + ".."
+            return name
+
+        @staticmethod
+        def _pct(quota, group_key):
+            try:
+                group = (quota or {}).get(group_key) or {}
+                bucket = group.get("5h") or group.get("weekly") or {}
+                remaining = bucket.get("remaining")
+                if remaining is None:
+                    return None
+                return "%d%%" % int(round(float(remaining)))
+            except Exception:
+                return None
+
+        def refresh(self):
+            """Refresh live labels + visibility from local caches only. Returns tooltip text."""
+            status = LocalApiHandler.cached_status if isinstance(LocalApiHandler.cached_status, dict) else {}
+            mode = status.get("quota_polling_mode") or get_setting("quota_polling_mode", "manual_active")
+            allow_cred = (mode != "off")
+            active = status.get("active")
+            if not isinstance(active, str):
+                active = get_active_email(allow_cred_read=allow_cred)
+            accounts = status.get("accounts")
+            if not isinstance(accounts, list):
+                accounts = get_saved_accounts(allow_cred_read=allow_cred)
+            quotas = status.get("quotas")
+            if not isinstance(quotas, dict):
+                try:
+                    quotas = get_cached_quotas(accounts, include_meta=True) or {}
+                except Exception:
+                    quotas = {}
+            try:
+                if "tokens_per_sec" in status and status.get("tokens_per_sec") is not None:
+                    burn = float(status.get("tokens_per_sec") or 0.0)
+                else:
+                    tok_sum = get_token_summary(time_range="today", account=active)
+                    burn = float((tok_sum or {}).get("burn_rate", {}).get("tokens_per_sec", 0.0) or 0.0)
+            except Exception:
+                burn = 0.0
+
+            if mode == "off":
+                self.dot.setStyleSheet("color: #71717a;")
+                self.account_lbl.setText("Local Mode")
+                self.account_lbl.setToolTip("Local-Only Safe Mode: no quota network calls")
+            else:
+                self.dot.setStyleSheet("color: #10b981;")
+                self.account_lbl.setText(self._short_handle(active))
+                self.account_lbl.setToolTip(active or "")
+
+            quota = quotas.get(active) if isinstance(quotas, dict) and active else None
+            gem = self._pct(quota, "gemini")
+            cla = self._pct(quota, "claude")
+            self.gemini_lbl.setVisible(mode != "off")
+            self.claude_lbl.setVisible(mode != "off")
+            self.gemini_lbl.setText("G %s" % (gem or "--%"))
+            self.claude_lbl.setText("C %s" % (cla or "--%"))
+            self.burn_lbl.setText("%.1f tok/s" % burn)
+            self.adjustSize()
+
+            self.apply_visibility()
+
+            return (
+                "Antigravity Control Center\n"
+                "Active: %s\n"
+                "Gemini: %s\n"
+                "Claude: %s\n"
+                "Local burn: %.1f tok/s\n"
+                "Quota mode: %s"
+            ) % (
+                ("Local Mode" if mode == "off" else (active or "None")),
+                (gem or "--"),
+                (cla or "--"),
+                burn,
+                mode,
+            )
+
+        def apply_visibility(self):
+            try:
+                enabled = bool(get_setting("enable_floating_hud", True))
+            except Exception:
+                enabled = True
+            if not enabled:
+                if self.isVisible():
+                    self.hide()
+                return
+            if not self._positioned:
+                self.restore_position()
+            if not self.isVisible():
+                self.show()
+
+        def hide_via_setting(self):
+            """Hide the pill and persist enable_floating_hud = False."""
+            try:
+                update_settings({"enable_floating_hud": False})
+            except Exception:
+                pass
+            self.hide()
+            try:
+                update_tray_menu()
+            except Exception:
+                pass
+            broadcast_status_event()
+
+    def _hide_hud():
+        try:
+            if FLOATING_HUD is not None:
+                FLOATING_HUD.hide()
+        except Exception:
+            pass
 
     def _hide_tray_icon():
         try:
@@ -2509,43 +2217,126 @@ def _run_daemon_inner():
         if _quitting:
             return
         _quitting = True
+        _hide_hud()
         _hide_tray_icon()
         close_ui_window_if_open()
         release_daemon_mutex()
         app.quit()
         threading.Thread(target=lambda: (time.sleep(0.35), os._exit(0)), daemon=True).start()
 
+    def _set_hud_enabled(checked):
+        try:
+            update_settings({"enable_floating_hud": bool(checked)})
+        except Exception:
+            pass
+        _refresh_hud()
+        broadcast_status_event()
+
+    def _on_refresh_active_quota_clicked():
+        threading.Thread(target=_bg_refresh_active_quota, daemon=True).start()
+
+    def _on_sign_out_clicked():
+        threading.Thread(target=_bg_sign_out, daemon=True).start()
+
+    def _bg_refresh_active_quota():
+        try:
+            active_now = get_active_email(allow_cred_read=True)
+            if not active_now or active_now == "default":
+                _notify("No active account", "Sign in to Antigravity first, then refresh the active quota.")
+                return
+            fetch_active_quota(active_now, force_refresh=True)
+            LocalApiHandler.cached_status = None
+            broadcast_status_event()
+            update_tray_menu()
+        except Exception as e:
+            log_msg(f"[Tray] Active quota refresh failed: {e}")
+
+    def _bg_switch_account(acc_email):
+        try:
+            if is_ai_generating():
+                _notify("Switch blocked", "Antigravity AI is generating a response. Let it finish, then switch accounts.")
+                return
+            last_sw = get_last_switch_info()
+            last_at = float(last_sw.get("last_switch_at", 0) or 0)
+            if last_at > 0 and (time.time() - last_at) < RAPID_SWITCH_WINDOW_SEC:
+                _notify("Switch blocked", "You switched accounts recently. Open the Control Center to confirm.")
+                return
+            res = switch_to_account(acc_email, restart_ide=True)
+            if res.get("ok"):
+                LocalApiHandler.cached_status = None
+                broadcast_status_event()
+                update_tray_menu()
+            else:
+                _notify("Switch failed", res.get("error") or "Could not switch accounts.")
+        except Exception as e:
+            log_msg(f"[Tray] Switch failed: {e}")
+
+    def _bg_sign_out():
+        try:
+            if is_ai_generating():
+                _notify("Sign-out blocked", "Antigravity AI is generating a response. Let it finish, then sign out.")
+                return
+            res = sign_out_antigravity(relaunch=True)
+            if res.get("ok"):
+                LocalApiHandler.cached_status = None
+                broadcast_status_event()
+                update_tray_menu()
+            else:
+                _notify("Sign-out failed", res.get("error") or "Could not sign out.")
+        except Exception as e:
+            log_msg(f"[Tray] Sign-out failed: {e}")
+
     def _do_update_menu():
         try:
             TRAY_MENU.clear()
-            active_em = get_active_email()
-            act_lbl = TRAY_MENU.addAction(f"Active: {active_em}")
+            mode = get_setting("quota_polling_mode", "manual_active")
+            local_only = (mode == "off")
+            active_em = get_active_email(allow_cred_read=not local_only)
+            accounts = get_saved_accounts(allow_cred_read=not local_only)
+
+            head = "Active: %s" % (active_em or "None")
+            if local_only:
+                head += "  (Local-Only)"
+            act_lbl = TRAY_MENU.addAction(head)
             act_lbl.setEnabled(False)
             TRAY_MENU.addSeparator()
 
-            def _bg_switch(acc_email):
-                res = switch_to_account(acc_email, restart_ide=True)
-                if res.get("ok"):
-                    LocalApiHandler.cached_status = None
-                    broadcast_status_event()
-                    update_tray_menu()
-
-            def _bg_refresh_quotas():
-                fetch_all_quotas_parallel(get_saved_accounts(), force_refresh=True)
-                LocalApiHandler.cached_status = None
-                broadcast_status_event()
-
-            for acc in get_saved_accounts():
-                prefix = "✓ " if acc == active_em else "   "
-                action = TRAY_MENU.addAction(f"{prefix}{acc}")
-                action.triggered.connect(lambda checked, a=acc: threading.Thread(target=_bg_switch, args=(a,), daemon=True).start())
+            if local_only:
+                note = TRAY_MENU.addAction("Local-Only Safe Mode: account actions disabled")
+                note.setEnabled(False)
+            else:
+                for acc in accounts:
+                    prefix = "\u2713 " if acc == active_em else "   "
+                    action = TRAY_MENU.addAction("%s%s" % (prefix, acc))
+                    if acc == active_em:
+                        action.setEnabled(False)
+                    else:
+                        action.triggered.connect(
+                            lambda checked=False, a=acc: threading.Thread(
+                                target=_bg_switch_account, args=(a,), daemon=True
+                            ).start()
+                        )
 
             TRAY_MENU.addSeparator()
             show_act = TRAY_MENU.addAction("Open Control Center")
             show_act.triggered.connect(lambda: open_or_restore_ui())
 
-            refresh_act = TRAY_MENU.addAction("Refresh Quotas Now")
-            refresh_act.triggered.connect(lambda: threading.Thread(target=_bg_refresh_quotas, daemon=True).start())
+            refresh_act = TRAY_MENU.addAction("Refresh Active Quota")
+            refresh_act.setEnabled(not local_only)
+            refresh_act.setToolTip(
+                "Local-Only Safe Mode is active. Change Quota Refresh Mode in Settings."
+                if local_only else "Refresh the active account quota only"
+            )
+            refresh_act.triggered.connect(lambda: _on_refresh_active_quota_clicked())
+
+            hud_act = TRAY_MENU.addAction("Show Floating Mini-HUD")
+            hud_act.setCheckable(True)
+            hud_act.setChecked(bool(get_setting("enable_floating_hud", True)))
+            hud_act.toggled.connect(_set_hud_enabled)
+
+            TRAY_MENU.addSeparator()
+            signout_act = TRAY_MENU.addAction("Clean Sign-Out (Official Login)")
+            signout_act.triggered.connect(lambda: _on_sign_out_clicked())
 
             TRAY_MENU.addSeparator()
             quit_act = TRAY_MENU.addAction("Quit Control Center")
@@ -2555,11 +2346,10 @@ def _run_daemon_inner():
 
     class _TrayBridge(QObject):
         sig_update_menu = pyqtSignal()
+        sig_update_hud = pyqtSignal()
         sig_quit = pyqtSignal()
 
     tray_bridge = _TrayBridge()
-    tray_bridge.sig_update_menu.connect(_do_update_menu)
-    tray_bridge.sig_quit.connect(on_quit_all)
 
     def update_tray_menu():
         try:
@@ -2567,13 +2357,43 @@ def _run_daemon_inner():
         except Exception:
             pass
 
+    def _refresh_hud():
+        """Refresh pill labels/visibility and the rich tray tooltip on the Qt main thread."""
+        tooltip = "Antigravity Control Center"
+        try:
+            if FLOATING_HUD is not None:
+                tooltip = FLOATING_HUD.refresh() or tooltip
+        except Exception:
+            pass
+        try:
+            if TRAY_ICON is not None:
+                TRAY_ICON.setToolTip(tooltip)
+        except Exception:
+            pass
+
+    def update_hud():
+        try:
+            tray_bridge.sig_update_hud.emit()
+        except Exception:
+            pass
+
+    tray_bridge.sig_update_menu.connect(_do_update_menu)
+    tray_bridge.sig_update_hud.connect(_refresh_hud)
+    tray_bridge.sig_quit.connect(on_quit_all)
+
     TRAY_MENU_UPDATE_CB = update_tray_menu
+    HUD_UPDATE_CB = update_hud
     QUIT_DAEMON_CB = lambda: tray_bridge.sig_quit.emit()
+
+    FLOATING_HUD = FloatingHudPill()
+
+    app.aboutToQuit.connect(_hide_hud)
     app.aboutToQuit.connect(_hide_tray_icon)
     TRAY_MENU.aboutToShow.connect(_do_update_menu)
     _do_update_menu()
     TRAY_ICON.setContextMenu(TRAY_MENU)
     TRAY_ICON.show()
+    _refresh_hud()
 
     def on_tray_activated(reason):
         if reason in (QSystemTrayIcon.DoubleClick, QSystemTrayIcon.Trigger):
@@ -2583,8 +2403,9 @@ def _run_daemon_inner():
 
     QTimer.singleShot(1000, _trim_working_set)
 
-    log_msg("[Daemon] Entering lightweight tray app.exec_() (Chromium-free)...")
+    log_msg("[Daemon] Entering lightweight tray app.exec_() (Chromium-free, no IDE patching)...")
     exit_code = app.exec_()
+    _hide_hud()
     _hide_tray_icon()
     log_msg(f"[Daemon] app.exec_() returned with exit code: {exit_code}")
     sys.exit(exit_code)

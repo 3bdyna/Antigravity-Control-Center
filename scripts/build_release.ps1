@@ -17,7 +17,7 @@ try {
     $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\AntigravityControlCenter"
     $InstalledExe = Join-Path $InstallDir "AntigravityControlCenter.exe"
     $UpdateLockFile = Join-Path $InstallDir ".updating.lock"
-    $CompanionScripts = @(
+    $LegacyCompanionScripts = @(
         "auto_patch_antigravity.js",
         "antigravity-drag-daemon.js",
         "antigravity_drag_daemon.pyw",
@@ -62,14 +62,17 @@ try {
         }
     }
 
-    function Sync-CompanionScripts {
-        $ScriptsSrcDir = Join-Path $RepoRoot "scripts"
-        foreach ($ScriptName in $CompanionScripts) {
-            $SrcPath = Join-Path $ScriptsSrcDir $ScriptName
-            if (-not (Test-Path $SrcPath)) {
-                throw "Missing companion script: $SrcPath"
+    function Remove-LegacyCompanionScripts {
+        # Legacy (<= 1.4.x) app.asar patcher & CDP drag-daemon scripts are no longer shipped.
+        # Purge any lingering copies from the install dir so nothing reinstalls them on launch.
+        if (-not (Test-Path $InstallDir)) {
+            return
+        }
+        foreach ($ScriptName in $LegacyCompanionScripts) {
+            $LegacyPath = Join-Path $InstallDir $ScriptName
+            if (Test-Path $LegacyPath) {
+                Remove-Item -Path $LegacyPath -Force -ErrorAction SilentlyContinue
             }
-            Copy-Item -Path $SrcPath -Destination (Join-Path $InstallDir $ScriptName) -Force
         }
     }
     # 1. Read APP_VERSION from version.py
@@ -117,7 +120,7 @@ try {
 
     # 3. Fast Path A: Static/script-only local sync (skips PyInstaller and Inno Setup)
     if ($InstallLocal -and $StaticOnly -and (-not $Publish) -and (Test-Path $InstalledExe)) {
-        Write-Host "[Release] Fast-syncing static assets and companion scripts to $InstallDir..." -ForegroundColor Cyan
+        Write-Host "[Release] Fast-syncing static assets to $InstallDir..." -ForegroundColor Cyan
         Stop-InstalledApp
 
         $InternalDir = Join-Path $InstallDir "_internal"
@@ -132,7 +135,7 @@ try {
             throw "robocopy static sync failed with exit code $LASTEXITCODE"
         }
 
-        Sync-CompanionScripts
+        Remove-LegacyCompanionScripts
         Start-InstalledAppDetached
         Write-Host "[Release] Fast static sync complete; app relaunched." -ForegroundColor Green
         return
@@ -173,7 +176,6 @@ try {
         (Join-Path $DistAppDir "_internal\_ssl.pyd"),
         (Join-Path $DistAppDir "_ssl.pyd")
     )
-    $BundledPatcher = Join-Path $DistAppDir "_internal\scripts\auto_patch_antigravity.js"
 
     if (-not (Test-Path $BuiltExe)) {
         throw "Missing PyInstaller output: $BuiltExe"
@@ -184,10 +186,7 @@ try {
     if (-not ($SslPydCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1)) {
         throw "Missing bundled _ssl.pyd in $DistAppDir (required for HTTPS updater)"
     }
-    if (-not (Test-Path $BundledPatcher)) {
-        throw "Missing bundled _internal\scripts\auto_patch_antigravity.js in $DistAppDir"
-    }
-    Write-Host "[Release] Verified PyInstaller bundle (exe, static\index.html, _ssl.pyd, _internal\scripts\auto_patch_antigravity.js)" -ForegroundColor Green
+    Write-Host "[Release] Verified PyInstaller bundle (exe, static\index.html, _ssl.pyd)" -ForegroundColor Green
 
     # 4b. Fast Path B: Local mirror sync without Inno Setup
     if ($InstallLocal -and (-not $StaticOnly) -and (-not $Publish) -and (Test-Path $InstalledExe)) {
@@ -199,7 +198,7 @@ try {
             throw "robocopy bundle mirror failed with exit code $LASTEXITCODE"
         }
 
-        Sync-CompanionScripts
+        Remove-LegacyCompanionScripts
         Clear-UpdateLock
         Start-InstalledAppDetached
         Write-Host "[Release] Local mirror sync complete; app relaunched." -ForegroundColor Green

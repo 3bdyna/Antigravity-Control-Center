@@ -29,11 +29,11 @@ description: >-
 ## Smart Local App Updates
 - Skip rebuilds for docs-only edits (`README.md`, `AGENTS.md`, `LICENSE`).
 - While iterating on quick UI/small tweaks, batch local rebuilds unless the user asks to test the installed app now.
-- When finishing a feature or ready to apply locally (after verification & commit/push), use `-StaticOnly` for `static/*`/companion scripts or `-SkipTests -InstallLocal` for Python changes.
+- When finishing a feature or ready to apply locally (after verification & commit/push), use `-StaticOnly` for `static/*` or `-SkipTests -InstallLocal` for Python changes.
 
 ## Release, Installer & Updater Guardrails (DO NOT BREAK)
 1. **Explicit Release Gate:** NEVER bump `version.APP_VERSION`, create git tags, or run `-Publish` unless explicitly requested by the user.
 2. **Fixed Inno Setup `AppId`:** Never change `AppId={{6E3A9B14-7C2D-4F8A-9B51-2D8E4C7A1F03}}` in `installer/AntigravityControlCenter.iss`, and never delete or modify `%USERPROFILE%\.gemini\antigravity-switcher` during install/uninstall.
 3. **Mutex & Security Parity:** Keep `DAEMON_MUTEX_NAME` (`Local\AntigravityControlCenterDaemon`) and `UI_MUTEX_NAME` (`Local\AntigravityControlCenterUI`) in `app.py` identical to `installer/AntigravityControlCenter.iss`.
 4. **Updater Security:** Keep `updater.py` stdlib-only, keep TLS verification enabled, enforce HTTPS + `TRUSTED_DOWNLOAD_HOSTS` on every redirect hop, verify SHA-256 via `hmac.compare_digest` before renaming `.part` -> `.exe`, and never accept installer paths from client HTTP requests.
-5. **Installed Paths:** Binary installs to `%LOCALAPPDATA%\Programs\AntigravityControlCenter\AntigravityControlCenter.exe` alongside bundled companion scripts (`auto_patch_antigravity.js`, `antigravity-drag-daemon.js`, `.vbs`, `.pyw`).
+5. **Installed Paths:** Binary installs to `%LOCALAPPDATA%\Programs\AntigravityControlCenter\AntigravityControlCenter.exe` as a self-contained bundle (no companion JS/py/vbs scripts); upgrades purge the 5 legacy patcher/CDP files via `[InstallDelete]` and `Remove-LegacyCompanionScripts`.

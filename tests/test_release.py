@@ -251,38 +251,59 @@ class TestInstallerAndPrivacyGuardrails(unittest.TestCase):
                 app._SETTINGS_CACHE = None
                 self.assertTrue(app.load_settings().get("enable_opencode_tracking"))
 
-    def test_companion_scripts_and_spec_bundle_parity(self):
+    def test_no_asar_patcher_or_cdp_daemon_bundled_and_installer_cleans_legacy(self):
         spec_path = REPO_ROOT / "AntigravityControlCenter.spec"
         build_script_path = REPO_ROOT / "scripts" / "build_release.ps1"
         spec_text = spec_path.read_text(encoding="utf-8")
         build_text = build_script_path.read_text(encoding="utf-8")
         iss_text = ISS_PATH.read_text(encoding="utf-8")
 
-        self.assertRegex(
-            spec_text,
-            r"""\(\s*['"]scripts/auto_patch_antigravity\.js['"]\s*,\s*['"]scripts['"]\s*\)""",
-            "AntigravityControlCenter.spec must bundle scripts/auto_patch_antigravity.js into scripts",
+        legacy_scripts = (
+            "auto_patch_antigravity.js",
+            "antigravity-drag-daemon.js",
+            "antigravity_drag_daemon.pyw",
+            "run_daemon.vbs",
+            "start-drag-daemon.vbs",
         )
 
-        companion_match = re.search(r"\$CompanionScripts\s*=\s*@\((.*?)\)", build_text, re.DOTALL)
-        self.assertIsNotNone(companion_match, "$CompanionScripts block not found in scripts/build_release.ps1")
-        companion_scripts = re.findall(r"""['"]([^'"]+)['"]""", companion_match.group(1))
-        self.assertGreater(len(companion_scripts), 0, "$CompanionScripts list must not be empty")
+        self.assertNotIn("auto_patch_antigravity.js", spec_text)
+        self.assertNotIn("antigravity-drag-daemon.js", spec_text)
 
         files_section_match = re.search(r"\[Files\](.*?)(?:\n\[[A-Za-z0-9_]+\]|\Z)", iss_text, re.DOTALL)
         self.assertIsNotNone(files_section_match, "[Files] section not found in AntigravityControlCenter.iss")
         files_section = files_section_match.group(1)
 
-        for script_name in companion_scripts:
-            self.assertTrue(
-                (REPO_ROOT / "scripts" / script_name).is_file(),
-                f"Companion script missing from scripts/: {script_name}",
+        delete_section_match = re.search(r"\[InstallDelete\](.*?)(?:\n\[[A-Za-z0-9_]+\]|\Z)", iss_text, re.DOTALL)
+        self.assertIsNotNone(delete_section_match, "[InstallDelete] section not found in AntigravityControlCenter.iss")
+        delete_section = delete_section_match.group(1)
+
+        for script_name in legacy_scripts:
+            self.assertFalse(
+                (REPO_ROOT / "scripts" / script_name).exists(),
+                f"Legacy patcher/CDP script must be deleted from scripts/: {script_name}",
             )
-            self.assertRegex(
-                files_section,
-                rf'Source:\s*"\.\.\\scripts\\{re.escape(script_name)}"',
-                f"Companion script missing from installer [Files]: {script_name}",
+            self.assertNotIn(script_name, files_section, f"Installer [Files] must not ship {script_name}")
+            self.assertIn(
+                script_name,
+                delete_section,
+                f"Installer [InstallDelete] must purge legacy {script_name} on upgrade",
             )
+            self.assertIn(
+                script_name,
+                build_text,
+                f"scripts/build_release.ps1 must clean legacy {script_name} on -InstallLocal",
+            )
+
+        self.assertIn("Remove-LegacyCompanionScripts", build_text)
+
+    def test_no_hardcoded_oauth_client_secret_or_enroll_endpoint(self):
+        switcher_src = (REPO_ROOT / "switcher.py").read_text(encoding="utf-8")
+        app_src = (REPO_ROOT / "app.py").read_text(encoding="utf-8")
+        for forbidden in ("CLIENT_SECRET", "GOCSPX-", "oauth2.googleapis.com/token", "reload_language_server"):
+            self.assertNotIn(forbidden, switcher_src, f"switcher.py must not contain {forbidden!r}")
+            self.assertNotIn(forbidden, app_src, f"app.py must not contain {forbidden!r}")
+        for forbidden in ("AntigravityAsarWatchdog", "OAuthCallbackHandler", '"/api/enroll"', '"/api/toggle-autopilot"'):
+            self.assertNotIn(forbidden, app_src, f"app.py must not contain {forbidden!r}")
 
     def test_restart_antigravity_never_uses_tree_kill(self):
         switcher_src = (REPO_ROOT / "switcher.py").read_text(encoding="utf-8")
@@ -432,43 +453,33 @@ class TestInstallerAndPrivacyGuardrails(unittest.TestCase):
 
             self.assertNotIn("error", summary)
             self.assertEqual(seen_bodies.get("retrieveUserQuotaSummary"), {"project": "aicode-consumers"})
-            self.assertEqual(seen_bodies.get("retrieveUserQuota"), {"project": "aicode-consumers"})
+            # Free/Starter accounts are weekly-only and must NOT fire the extra retrieveUserQuota RPC
+            self.assertNotIn("retrieveUserQuota", seen_bodies)
             self.assertAlmostEqual(summary["gemini"]["weekly"]["remaining"], 97.0, places=1)
             self.assertNotIn("5h", summary["gemini"])
             self.assertEqual(summary["tier"]["tier_label"], "FREE")
 
-            # Weekly-only account should remain eligible for scoring & recommendations
-            self.assertGreater(switcher.score_account(summary), 0.0)
-            recs = switcher.evaluate_account_recommendations(
+            # Neutral statuses only (no quota-hopping recommendations or scoring)
+            self.assertFalse(hasattr(switcher, "score_account"))
+            self.assertFalse(hasattr(switcher, "evaluate_account_recommendations"))
+            statuses = switcher.build_neutral_account_statuses(
                 "depleted@example.com",
                 ["depleted@example.com", email],
-                {
-                    "depleted@example.com": {"gemini": {"5h": {"remaining": 0.0}, "weekly": {"remaining": 50.0}}},
-                    email: summary,
-                },
             )
-            self.assertEqual(recs["best"], email)
+            self.assertEqual(statuses["details"]["depleted@example.com"]["badge_label"], "Active")
+            self.assertEqual(statuses["details"][email]["badge_label"], "Saved")
 
     def test_update_lock_coordination_across_install_and_launchers(self):
         iss_text = ISS_PATH.read_text(encoding="utf-8")
         build_text = (REPO_ROOT / "scripts" / "build_release.ps1").read_text(encoding="utf-8")
-        patcher_text = (REPO_ROOT / "scripts" / "auto_patch_antigravity.js").read_text(encoding="utf-8")
-        drag_text = (REPO_ROOT / "scripts" / "antigravity-drag-daemon.js").read_text(encoding="utf-8")
         updater_text = (REPO_ROOT / "updater.py").read_text(encoding="utf-8")
 
         for name, text in (
             ("AntigravityControlCenter.iss", iss_text),
             ("build_release.ps1", build_text),
-            ("auto_patch_antigravity.js", patcher_text),
-            ("antigravity-drag-daemon.js", drag_text),
             ("updater.py", updater_text),
         ):
             self.assertIn(".updating.lock", text, f"{name} must participate in .updating.lock update guard")
-
-        self.assertIn("_socket.pyd", patcher_text)
-        self.assertIn("base_library.zip", patcher_text)
-        self.assertIn("_socket.pyd", drag_text)
-        self.assertIn("base_library.zip", drag_text)
 
     def test_account_meta_hidden_persistence(self):
         import switcher

@@ -1,11 +1,12 @@
 """
-Parallel Quota Engine and Account Switcher for Antigravity Control Center.
-Handles Windows DPAPI credential management, parallel instant quota polling,
-account switching, and reset clock calculations.
+Quota Engine and Account Switcher for Antigravity Control Center.
+Handles Windows DPAPI credential management, sequential quota polling with
+circuit breakers, safe account switching, and reset clock calculations.
 """
 import os
 import sys
 import json
+import copy
 import time
 import shutil
 import subprocess
@@ -14,10 +15,8 @@ import threading
 import ctypes
 import ctypes.wintypes
 import urllib.request
-import urllib.parse
 import urllib.error
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 USERPROFILE = os.environ.get("USERPROFILE", "")
@@ -30,9 +29,7 @@ ACCOUNTS_DIR = os.path.join(SWITCHER_DIR, "accounts")
 ACTIVE_FILE = os.path.join(SWITCHER_DIR, "active_email.txt")
 AUTOPILOT_PID = os.path.join(SWITCHER_DIR, "autopilot.pid")
 LOG_FILE = os.path.join(SWITCHER_DIR, "autopilot.log")
-
-CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
-CLIENT_SECRET = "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"
+SWITCH_HISTORY_FILE = os.path.join(SWITCHER_DIR, "switch_history.json")
 
 DPAPI_MAGIC = b"AGDPAPI1"
 
@@ -40,10 +37,13 @@ DPAPI_MAGIC = b"AGDPAPI1"
 _QUOTA_LOCK = threading.Lock()
 _QUOTA_CACHE = {}
 _QUOTA_CACHE_TIME = {}
-CACHE_TTL = 60.0  # seconds fallback
-ACTIVE_CACHE_TTL = 60.0  # Active account cache TTL (1 min)
-STANDBY_CACHE_TTL = 300.0  # Standby account cache TTL (5 mins)
+CACHE_TTL = 300.0  # seconds fallback
+ACTIVE_CACHE_TTL = 300.0  # Active account cache TTL (5 mins, quiet RPC budget)
 _RATE_LIMIT_COOLDOWN = 0.0  # Exponential backoff cooldown timestamp
+_RATE_LIMIT_STREAK = 0  # Consecutive HTTP 429 counter (resets on HTTP 200)
+_FORBIDDEN_COOLDOWN_SEC = 1800.0  # Per-account HTTP 403 cooldown (30 mins)
+_FORBIDDEN_COOLDOWN = {}  # email -> unix timestamp when the 403 pause expires
+RAPID_SWITCH_WINDOW_SEC = 1800.0  # Recent-switch guard window for the UI (30 mins)
 QUOTA_CACHE_FILE = os.path.join(SWITCHER_DIR, "quotas_cache.json")
 
 
@@ -216,26 +216,27 @@ def read_windows_credential(target_name=CRED_TARGET):
         return {
             "target": cred.TargetName,
             "user_name": cred.UserName or "",
+            "comment": cred.Comment or "",
             "persist": cred.Persist,
             "blob": blob
         }
     finally:
         advapi32.CredFree(pcred)
 
-def write_windows_credential(target_name, blob, user_name=""):
+def write_windows_credential(target_name, blob, user_name="", comment="", persist=2):
     blob_bytes = blob if isinstance(blob, bytes) else blob.encode("utf-8")
     cred = CREDENTIALW()
     cred.Flags = 0
     cred.Type = 1  # CRED_TYPE_GENERIC
     cred.TargetName = target_name
-    cred.Comment = "Managed by Antigravity Control Center"
+    cred.Comment = comment if comment else None
     cred.CredentialBlobSize = len(blob_bytes)
     cred.CredentialBlob = ctypes.cast(ctypes.c_char_p(blob_bytes), ctypes.c_void_p)
-    cred.Persist = 2  # CRED_PERSIST_LOCAL_MACHINE
+    cred.Persist = int(persist) if persist else 2  # CRED_PERSIST_LOCAL_MACHINE by default
     cred.AttributeCount = 0
     cred.Attributes = None
     cred.TargetAlias = None
-    cred.UserName = user_name
+    cred.UserName = user_name or None
     return bool(advapi32.CredWriteW(ctypes.byref(cred), 0))
 
 def delete_windows_credential(target_name=CRED_TARGET):
@@ -266,27 +267,112 @@ def fetch_email_from_blob(blob):
         pass
     return None
 
-def refresh_access_token(refresh_token):
-    if not refresh_token:
+def _read_live_active_token(email):
+    """
+    Reads the live Windows Credential Manager session produced by the official Antigravity IDE.
+
+    Returns a dict with "access_token" plus any expiry metadata, or None when the credential is
+    missing, unreadable, or belongs to a different Google account. Read-only: never mints tokens.
+    """
+    if not email or not isinstance(email, str) or os.name != "nt":
         return None
     try:
-        payload = {
-            "client_id": CLIENT_ID,
-            "client_secret": CLIENT_SECRET,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token"
-        }
-        req_data = urllib.parse.urlencode(payload).encode("utf-8")
-        req = urllib.request.Request(
-            "https://oauth2.googleapis.com/token",
-            data=req_data,
-            headers={"Content-Type": "application/x-www-form-urlencoded"}
-        )
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            return data.get("access_token")
+        win = read_windows_credential(CRED_TARGET)
     except Exception:
         return None
+    if not win or not win.get("blob"):
+        return None
+    blob = win["blob"]
+    try:
+        owner = fetch_email_from_blob(blob)
+    except Exception:
+        owner = None
+    if not owner or str(owner).strip().lower() != email.strip().lower():
+        return None
+    try:
+        data = json.loads(blob.decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    tok_obj = data.get("token")
+    result = {}
+    if isinstance(tok_obj, dict):
+        result["access_token"] = tok_obj.get("access_token", "") or ""
+        for key in ("expiry", "expiry_date", "expires_at"):
+            if key in tok_obj:
+                result[key] = tok_obj[key]
+    elif isinstance(tok_obj, str):
+        result["access_token"] = tok_obj
+    else:
+        result["access_token"] = data.get("access_token", "") or ""
+    if not result.get("access_token"):
+        return None
+    return result
+
+
+def _is_token_expired(tok_obj):
+    """
+    True only when an expiry field is present and the token is expired (30s safety margin).
+
+    Understands "expiry" ISO-8601 strings and "expiry_date" / "expires_at" epoch seconds or
+    milliseconds. Unknown/absent fields are treated as NOT expired — the API decides instead.
+    """
+    if not isinstance(tok_obj, dict):
+        return False
+    now = time.time()
+    margin = 30.0
+
+    def _from_epoch(value):
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            return None
+        if num <= 0:
+            return None
+        if num >= 1e12:  # milliseconds
+            num /= 1000.0
+        return num
+
+    def _from_iso(value):
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except Exception:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        try:
+            return dt.timestamp()
+        except Exception:
+            return None
+
+    def _coerce(value):
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return _from_epoch(value)
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if text.replace(".", "", 1).isdigit():
+                epoch = _from_epoch(text)
+                if epoch is not None:
+                    return epoch
+            return _from_iso(text)
+        return None
+
+    for key in ("expiry_date", "expires_at", "expiry"):
+        if key not in tok_obj:
+            continue
+        ts = _coerce(tok_obj.get(key))
+        if ts is None:
+            continue
+        return (now + margin) >= ts
+    return False
 
 def parse_reset_delta(reset_time_str):
     """
@@ -339,7 +425,7 @@ _ACCOUNT_META_LOCK = threading.Lock()
 _TIER_CACHE = {}
 _PROJECT_CACHE = {}
 _TIER_CACHE_TIME = {}
-_TIER_CACHE_TTL = 6 * 3600.0
+_TIER_CACHE_TTL = 24 * 3600.0
 
 
 def normalize_subscription_tier(lca_res):
@@ -588,20 +674,79 @@ def get_antigravity_hub_user_agent():
     return ua
 
 
-def fetch_quota_summary(email, force_refresh=False):
-    """Fetches real-time quota for a given account email with tiered caching & safety backoff."""
-    global _RATE_LIMIT_COOLDOWN
-    now = time.time()
-    active_email = get_active_email()
-    ttl = ACTIVE_CACHE_TTL if email == active_email else STANDBY_CACHE_TTL
+def recompute_cached_reset_deltas(quotas_dict):
+    """
+    Recomputes human-readable reset deltas for already-cached quota payloads.
 
-    # If in rate-limit cooldown, return cached data
-    with _QUOTA_LOCK:
-        if now < _RATE_LIMIT_COOLDOWN and email in _QUOTA_CACHE:
-            return dict(_QUOTA_CACHE[email])
-        if not force_refresh and email in _QUOTA_CACHE:
-            if now - _QUOTA_CACHE_TIME.get(email, 0) < ttl:
-                return dict(_QUOTA_CACHE[email])
+    Purely local clock math (zero network calls, zero credential reads) so cached payloads never
+    show a stale "resets in ..." countdown.
+    """
+    if not isinstance(quotas_dict, dict):
+        return quotas_dict
+    for _acc, acc_data in quotas_dict.items():
+        if not isinstance(acc_data, dict):
+            continue
+        for group_key in ("gemini", "claude"):
+            group = acc_data.get(group_key)
+            if not isinstance(group, dict):
+                continue
+            for bucket_key in ("5h", "weekly"):
+                bucket = group.get(bucket_key)
+                if not isinstance(bucket, dict):
+                    continue
+                reset_time = bucket.get("resetTime")
+                if not reset_time:
+                    continue
+                delta, local_target = parse_reset_delta(reset_time)
+                bucket["resetDelta"] = delta
+                bucket["resetLocalTime"] = local_target
+    return quotas_dict
+
+
+def fetch_quota_summary(email, force_refresh=False, allow_live_cred=True):
+    """
+    Fetches quota for one account with a quiet RPC budget.
+
+    Circuit breakers (zero network calls while active):
+      * per-account HTTP 403 pause -> _FORBIDDEN_COOLDOWN (30 mins)
+      * global HTTP 429 backoff    -> _RATE_LIMIT_COOLDOWN (exponential, capped 30 mins)
+
+    The active account's live Windows Credential session is preferred when available. Tokens are
+    never minted or refreshed from here: this app holds no OAuth client secret.
+    """
+    global _RATE_LIMIT_COOLDOWN, _RATE_LIMIT_STREAK
+    now = time.time()
+
+    def _cached_copy():
+        with _QUOTA_LOCK:
+            cached = _QUOTA_CACHE.get(email)
+        if not isinstance(cached, dict):
+            return None
+        snapshot = copy.deepcopy(cached)
+        recompute_cached_reset_deltas({email: snapshot})
+        return snapshot
+
+    # 1. Per-account HTTP 403 pause — never hit the network again while it lasts.
+    forbidden_until = _FORBIDDEN_COOLDOWN.get(email, 0)
+    if forbidden_until > now:
+        return {"error": "HTTP 403: Access restricted (paused 30m)", "forbidden_until": forbidden_until}
+
+    # 2. Global HTTP 429 backoff — prefer the last known good payload.
+    if _RATE_LIMIT_COOLDOWN > now:
+        cached = _cached_copy()
+        if cached is not None:
+            return cached
+        return {"error": "HTTP 429: Rate limited by Google (backing off)", "rate_limited_until": _RATE_LIMIT_COOLDOWN}
+
+    # 3. Fresh cache hit.
+    if not force_refresh:
+        with _QUOTA_LOCK:
+            cached = _QUOTA_CACHE.get(email)
+            cached_at = _QUOTA_CACHE_TIME.get(email, 0.0)
+        if isinstance(cached, dict) and (now - cached_at) < ACTIVE_CACHE_TTL:
+            fresh = copy.deepcopy(cached)
+            recompute_cached_reset_deltas({email: fresh})
+            return fresh
 
     ensure_dirs()
     acc_dir = get_account_dir(email)
@@ -609,65 +754,53 @@ def fetch_quota_summary(email, force_refresh=False):
         return {"error": "Invalid account identifier"}
     cred_file = os.path.join(acc_dir, "cred.bin")
 
-    if not os.path.exists(cred_file):
-        return {"error": "No credential file found"}
-
-    try:
-        blob = read_cred_blob(cred_file)
-        cred_data = json.loads(blob.decode("utf-8", errors="ignore"))
-    except Exception as e:
-        return {"error": f"Failed to load credentials: {e}"}
-
-    tok_obj = cred_data.get("token", {})
+    # Resolve the access token: live active session first, saved profile credential otherwise.
+    tok_obj = None
     access_token = ""
-    refresh_token = ""
-    if isinstance(tok_obj, dict):
-        access_token = tok_obj.get("access_token", "")
-        refresh_token = tok_obj.get("refresh_token", "")
-    elif isinstance(tok_obj, str):
-        access_token = tok_obj
-
-    def _refresh_and_persist():
-        nonlocal access_token
-        if not refresh_token:
-            return None
-        new_tok = refresh_access_token(refresh_token)
-        if new_tok:
-            access_token = new_tok
-            if isinstance(tok_obj, dict):
-                tok_obj["access_token"] = new_tok
-                try:
-                    write_cred_blob(cred_file, json.dumps(cred_data).encode("utf-8"))
-                except Exception:
-                    pass
-        return new_tok
-
-    # Always ensure valid access token
-    if not access_token and refresh_token:
-        _refresh_and_persist()
+    if allow_live_cred:
+        try:
+            live_email = get_active_email(allow_cred_read=True)
+        except Exception:
+            live_email = "default"
+        if live_email and str(live_email).strip().lower() == email.strip().lower():
+            live_tok = _read_live_active_token(email)
+            if live_tok and live_tok.get("access_token"):
+                tok_obj = live_tok
+                access_token = live_tok["access_token"]
 
     if not access_token:
-        return {"error": "Missing access token"}
+        if not os.path.exists(cred_file):
+            return {"error": "No credential file found"}
+        try:
+            blob = read_cred_blob(cred_file)
+            cred_data = json.loads(blob.decode("utf-8", errors="ignore"))
+        except Exception as e:
+            return {"error": f"Failed to load credentials: {e}"}
+        saved_tok = cred_data.get("token") if isinstance(cred_data, dict) else None
+        if isinstance(saved_tok, dict):
+            tok_obj = saved_tok
+            access_token = saved_tok.get("access_token", "") or ""
+        elif isinstance(saved_tok, str):
+            tok_obj = {"access_token": saved_tok}
+            access_token = saved_tok
+
+    if not access_token or _is_token_expired(tok_obj):
+        return {"error": "Session token expired — open Antigravity to refresh"}
 
     ua = get_antigravity_hub_user_agent()
     url = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
 
-    # Fetch cached tier & cloudaicompanionProject from loadCodeAssist (required by
-    # Free/Starter accounts, which reject empty {} bodies on quota endpoints with HTTP 403).
+    # Tier & cloudaicompanionProject come from loadCodeAssist through the 24h cache — never forced.
     try:
         tier_info, project = fetch_account_code_assist_info(
-            email, access_token, ua, force_refresh=force_refresh, raise_on_401=True
+            email, access_token, ua, force_refresh=False, raise_on_401=True
         )
     except urllib.error.HTTPError as e:
-        if e.code == 401 and refresh_token:
-            if _refresh_and_persist():
-                tier_info, project = fetch_account_code_assist_info(
-                    email, access_token, ua, force_refresh=True
-                )
-            else:
-                return {"error": "HTTP 401: Unauthorized (refresh failed)"}
-        else:
-            tier_info, project = (None, "")
+        if e.code == 401:
+            return {"error": "Session token expired — open Antigravity to refresh"}
+        tier_info, project = (None, "")
+    except Exception:
+        tier_info, project = (None, "")
 
     def _build_body(proj):
         return json.dumps({"project": proj}).encode("utf-8") if proj else b"{}"
@@ -689,38 +822,29 @@ def fetch_quota_summary(email, force_refresh=False):
         try:
             res = do_call(access_token, project)
         except urllib.error.HTTPError as e:
+            if e.code == 401:
+                # Never loop with a refresh: the official IDE owns token renewal.
+                return {"error": "Session token expired — open Antigravity to refresh"}
+            if e.code == 403:
+                until = time.time() + _FORBIDDEN_COOLDOWN_SEC
+                _FORBIDDEN_COOLDOWN[email] = until
+                return {"error": "HTTP 403: Access restricted (paused 30m)", "forbidden_until": until}
             if e.code == 429:
-                import random
-                _RATE_LIMIT_COOLDOWN = time.time() + random.uniform(100.0, 140.0)
-                with _QUOTA_LOCK:
-                    if email in _QUOTA_CACHE:
-                        return dict(_QUOTA_CACHE[email])
-                return {"error": "HTTP 429: Rate limited by Google (backing off)"}
-            if e.code == 401 and refresh_token:
-                # Refresh once
-                new_tok = _refresh_and_persist()
-                if new_tok:
-                    if not project:
-                        tier_info, project = fetch_account_code_assist_info(
-                            email, new_tok, ua, force_refresh=True
-                        )
-                    res = do_call(new_tok, project)
-                else:
-                    return {"error": "HTTP 401: Unauthorized (refresh failed)"}
-            elif e.code == 403:
-                # Retry once after force-refreshing cloudaicompanionProject if not already sent
-                retry_tier, retry_proj = fetch_account_code_assist_info(
-                    email, access_token, ua, force_refresh=True
-                )
-                if retry_tier:
-                    tier_info = retry_tier
-                if retry_proj and retry_proj != project:
-                    project = retry_proj
-                    res = do_call(access_token, project)
-                else:
-                    return {"error": f"HTTP {e.code}"}
-            else:
-                return {"error": f"HTTP {e.code}"}
+                _RATE_LIMIT_STREAK += 1
+                delay = min(1800.0, 120.0 * (2 ** (_RATE_LIMIT_STREAK - 1)))
+                _RATE_LIMIT_COOLDOWN = time.time() + delay
+                cached = _cached_copy()
+                if cached is not None:
+                    return cached
+                return {
+                    "error": "HTTP 429: Rate limited by Google (backing off)",
+                    "rate_limited_until": _RATE_LIMIT_COOLDOWN,
+                }
+            return {"error": f"HTTP {e.code}"}
+
+        # HTTP 200 — clear the breakers for this account.
+        _RATE_LIMIT_STREAK = 0
+        _FORBIDDEN_COOLDOWN.pop(email, None)
 
         summary = {}
         for g in res.get("groups", []):
@@ -746,9 +870,14 @@ def fetch_quota_summary(email, force_refresh=False):
         # Fallback: some accounts on newer model rollouts omit the Gemini (or Claude)
         # group in retrieveUserQuotaSummary; fill missing 5h buckets via retrieveUserQuota.
         # Guard: Starter/Free accounts only have a weekly bucket (reset >12h away / matching
-        # weekly.resetTime), so never mislabel a weekly bucket as a 5h cycle.
+        # weekly.resetTime), so never mislabel a weekly bucket as a 5h cycle — and skip the extra
+        # RPC entirely for them, keeping Free plan checks at exactly one call.
+        tier_label = tier_info.get("tier_label", "") if isinstance(tier_info, dict) else ""
         need_gemini_5h = not summary.get("gemini", {}).get("5h")
         need_claude_5h = not summary.get("claude", {}).get("5h")
+        if tier_label == "FREE":
+            need_gemini_5h = False
+            need_claude_5h = False
         if need_gemini_5h or need_claude_5h:
             try:
                 fb_req = urllib.request.Request(
@@ -806,19 +935,18 @@ def fetch_quota_summary(email, force_refresh=False):
                 pass
 
         if not tier_info:
-            tier_info = fetch_account_tier(email, access_token, ua, force_refresh=force_refresh)
-        if not tier_info:
             with _QUOTA_LOCK:
                 prev = _QUOTA_CACHE.get(email, {})
                 if isinstance(prev, dict) and isinstance(prev.get("tier"), dict):
-                    tier_info = dict(prev["tier"])
+                    tier_info = copy.deepcopy(prev["tier"])
         if tier_info:
             summary["tier"] = tier_info
 
+        summary["cached_at"] = now
         with _QUOTA_LOCK:
-            _QUOTA_CACHE[email] = summary
+            _QUOTA_CACHE[email] = copy.deepcopy(summary)
             _QUOTA_CACHE_TIME[email] = now
-        return dict(summary)
+        return copy.deepcopy(summary)
     except Exception as e:
         return {"error": str(e)}
 
@@ -886,44 +1014,86 @@ def get_account_meta_info(accounts):
 
     return info_map
 
-def fetch_all_quotas_parallel(accounts, force_refresh=False):
+def _attach_account_meta(res, email):
+    """Attaches google_account / duplicate metadata to a single quota payload (local only)."""
+    if not isinstance(res, dict):
+        return res
+    try:
+        meta = get_account_meta_info([email]).get(email, {})
+    except Exception:
+        meta = {}
+    res["google_account"] = meta.get("google_account", email)
+    res["is_duplicate"] = meta.get("is_duplicate", False)
+    res["duplicate_of"] = meta.get("duplicate_of", None)
+    return res
+
+
+def fetch_active_quota(active_email, force_refresh=False):
     """
-    Instantly refreshes quotas for ALL accounts concurrently in parallel.
-    Completes in <1.0 second.
+    Sequential quota check for the ACTIVE account only (one network path, never a parallel blast).
+
+    Returns {} when there is no usable active account.
     """
-    results = {}
-    if not accounts:
-        return results
+    if not active_email or not isinstance(active_email, str):
+        return {}
+    email = active_email.strip()
+    if not email or email == "default" or not get_account_dir(email):
+        return {}
 
-    meta_info = get_account_meta_info(accounts)
+    res = fetch_quota_summary(email, force_refresh=force_refresh, allow_live_cred=True)
+    _attach_account_meta(res, email)
+    save_quota_disk_cache()
+    return {email: res}
 
-    with ThreadPoolExecutor(max_workers=min(6, len(accounts))) as executor:
-        future_map = {executor.submit(fetch_quota_summary, acc, force_refresh): acc for acc in accounts}
-        for future in as_completed(future_map):
-            acc = future_map[future]
-            try:
-                res = future.result()
-                if isinstance(res, dict):
-                    m = meta_info.get(acc, {})
-                    res["google_account"] = m.get("google_account", acc)
-                    res["is_duplicate"] = m.get("is_duplicate", False)
-                    res["duplicate_of"] = m.get("duplicate_of", None)
-                results[acc] = res
-            except Exception as e:
-                results[acc] = {"error": str(e)}
 
-    # Inject meta for cached results as well
-    for acc, res in results.items():
-        if isinstance(res, dict) and "google_account" not in res:
+def fetch_single_account_quota(email, force_refresh=True):
+    """Sequential quota check for one explicitly requested account."""
+    if not email or not isinstance(email, str):
+        return {"error": "Invalid account identifier"}
+    target = email.strip()
+    if not target or not get_account_dir(target):
+        return {"error": "Invalid account identifier"}
+    try:
+        active_email = get_active_email(allow_cred_read=True)
+    except Exception:
+        active_email = "default"
+
+    res = fetch_quota_summary(
+        target, force_refresh=force_refresh, allow_live_cred=(target == active_email)
+    )
+    _attach_account_meta(res, target)
+    save_quota_disk_cache()
+    return res
+
+
+def get_cached_quotas(accounts, include_meta=True):
+    """
+    Builds a quota payload strictly from the in-memory cache.
+
+    Zero network calls and zero CredReadW: refresh deltas are recomputed locally only.
+    """
+    result = {}
+    accs = [a for a in (accounts or []) if isinstance(a, str) and a.strip()]
+    with _QUOTA_LOCK:
+        for acc in accs:
+            cached = _QUOTA_CACHE.get(acc)
+            result[acc] = copy.deepcopy(cached) if isinstance(cached, dict) else {}
+    recompute_cached_reset_deltas(result)
+    if include_meta and accs:
+        try:
+            meta_info = get_account_meta_info(accs)
+        except Exception:
+            meta_info = {}
+        for acc, res in result.items():
+            if not res:
+                continue  # never fabricate a payload for an account with no cached quota
             m = meta_info.get(acc, {})
             res["google_account"] = m.get("google_account", acc)
             res["is_duplicate"] = m.get("is_duplicate", False)
             res["duplicate_of"] = m.get("duplicate_of", None)
+    return result
 
-    save_quota_disk_cache()
-    return results
-
-def get_saved_accounts():
+def get_saved_accounts(allow_cred_read=True):
     ensure_dirs()
     accs = []
     if os.path.exists(ACCOUNTS_DIR):
@@ -931,12 +1101,12 @@ def get_saved_accounts():
             p = os.path.join(ACCOUNTS_DIR, name)
             if os.path.isdir(p) and os.path.exists(os.path.join(p, "cred.bin")):
                 accs.append(name)
-    active = get_active_email()
-    if active and active not in accs:
+    active = get_active_email(allow_cred_read=allow_cred_read)
+    if active and active != "default" and active not in accs:
         accs.append(active)
     return sorted(list(set(accs)))
 
-def get_active_email():
+def get_active_email(allow_cred_read=True):
     if os.path.exists(ACTIVE_FILE):
         try:
             with open(ACTIVE_FILE, "r", encoding="utf-8") as f:
@@ -945,12 +1115,13 @@ def get_active_email():
                     return em
         except Exception:
             pass
+    if not allow_cred_read:
+        return "default"
     win = read_windows_credential()
     if win and win.get("blob"):
         em = fetch_email_from_blob(win["blob"])
         if em:
-            with open(ACTIVE_FILE, "w", encoding="utf-8") as f:
-                f.write(em)
+            atomic_write_text(ACTIVE_FILE, em)
             return em
     return "default"
 
@@ -972,7 +1143,13 @@ def save_active_credential():
     write_cred_blob(os.path.join(acc_dir, "cred.bin"), cred["blob"])
     atomic_write_text(
         os.path.join(acc_dir, "meta.json"),
-        json.dumps({"email": email, "user_name": cred["user_name"], "updated": datetime.now().isoformat()}, indent=2)
+        json.dumps({
+            "email": email,
+            "user_name": cred.get("user_name", ""),
+            "comment": cred.get("comment", ""),
+            "persist": cred.get("persist", 2),
+            "updated": datetime.now().isoformat(),
+        }, indent=2)
     )
     atomic_write_text(ACTIVE_FILE, email)
     return email
@@ -1267,8 +1444,17 @@ def _collect_descendant_pids(procs, root_pids, exclude_pids):
     return result
 
 
-def stop_antigravity(timeout_sec=6.0):
-    """Stop Antigravity.exe and its language-server sidecars without ever killing Control Center."""
+def stop_antigravity(timeout_sec=6.0, graceful_sec=5.0):
+    """
+    Stop Antigravity.exe and its language-server sidecars without ever killing Control Center.
+
+    Phase 1 is a graceful close (taskkill WITHOUT /F and WITHOUT /T) so the IDE can flush its
+    profile. Phase 2 is a targeted force-kill fallback used ONLY for processes still alive after
+    the graceful window. A tree-kill (/T) is never used: when Control Center was launched from the
+    IDE it lives inside Antigravity.exe's process tree.
+
+    Returns True only when zero target processes remain alive.
+    """
     if os.name != "nt":
         return True
     flags = 0x08000000  # CREATE_NO_WINDOW
@@ -1284,6 +1470,28 @@ def stop_antigravity(timeout_sec=6.0):
         except Exception:
             pass
 
+    target_names = {"antigravity.exe", "language_server.exe", "language_server_windows_x64.exe"}
+
+    def _alive_targets():
+        try:
+            return [p for p in _list_windows_processes() if (p.get("name") or "").lower() in target_names]
+        except Exception:
+            return []
+
+    # Phase 1 — graceful request, no /F and no /T.
+    _run_taskkill(["/IM", "Antigravity.exe"])
+
+    graceful_deadline = time.time() + max(0.0, float(graceful_sec))
+    while True:
+        if not _alive_targets():
+            # Brief settle for OS file-handle & socket release before relaunch.
+            time.sleep(0.3)
+            return True
+        if time.time() >= graceful_deadline:
+            break
+        time.sleep(0.25)
+
+    # Phase 2 — targeted force-kill fallback for whatever ignored the graceful request.
     try:
         procs = _list_windows_processes()
     except Exception:
@@ -1311,14 +1519,10 @@ def stop_antigravity(timeout_sec=6.0):
             args.extend(["/PID", str(pid)])
         _run_taskkill(args)
 
-    target_names = {"antigravity.exe", "language_server.exe", "language_server_windows_x64.exe"}
     deadline = time.time() + max(0.0, float(timeout_sec))
     alive = []
     while True:
-        try:
-            alive = [p for p in _list_windows_processes() if (p.get("name") or "").lower() in target_names]
-        except Exception:
-            alive = []
+        alive = _alive_targets()
         if not alive or time.time() >= deadline:
             break
         time.sleep(0.25)
@@ -1381,25 +1585,79 @@ def restart_antigravity(before_relaunch=None):
 
     return launch_antigravity(exe_path)
 
-def reload_language_server():
+def build_neutral_account_statuses(active_email, accounts):
     """
-    Gracefully restarts the language_server process without closing Antigravity IDE.
-    The IDE's host bridge automatically respawns language_server with the updated credentials.
-    """
-    try:
-        flags = 0x08000000 if os.name == 'nt' else 0  # CREATE_NO_WINDOW
-        for img in ("language_server_windows_x64.exe", "language_server.exe"):
-            subprocess.run(["taskkill", "/F", "/IM", img], capture_output=True, creationflags=flags, timeout=5)
-        return True
-    except Exception:
-        return False
+    Neutral, opinion-free status badges for the account list.
 
-def switch_to_account(target_email, restart_ide=False, reload_ls=True):
+    No scoring, no "recommended account" nudging and no auto-hop hints: Control Center only
+    reports which profile is active and which are saved.
+    """
+    details = {}
+    active = active_email if isinstance(active_email, str) else ""
+    for acc in accounts or []:
+        if not isinstance(acc, str) or not acc:
+            continue
+        is_active = bool(active) and acc == active
+        details[acc] = {
+            "status": "active" if is_active else "saved",
+            "badge_label": "Active" if is_active else "Saved",
+            "badge_color": "emerald" if is_active else "gray",
+            "reason": "Active Profile" if is_active else "Saved Profile",
+        }
+    return {"details": details}
+
+
+def record_switch_timestamp(target_email):
+    """Atomically records the most recent profile switch (local file only)."""
+    payload = {"last_switch_at": time.time(), "last_email": target_email or ""}
+    try:
+        ensure_dirs()
+        atomic_write_text(SWITCH_HISTORY_FILE, json.dumps(payload))
+    except Exception:
+        pass
+    return payload
+
+
+def get_last_switch_info():
+    """Reads the last recorded switch; safe defaults when the history file is absent/corrupt."""
+    default = {"last_switch_at": 0.0, "last_email": ""}
+    try:
+        if not os.path.exists(SWITCH_HISTORY_FILE):
+            return default
+        with open(SWITCH_HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return default
+    if not isinstance(data, dict):
+        return default
+    try:
+        last_switch_at = float(data.get("last_switch_at", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        last_switch_at = 0.0
+    last_email = data.get("last_email", "")
+    return {
+        "last_switch_at": last_switch_at,
+        "last_email": last_email if isinstance(last_email, str) else "",
+    }
+
+
+def switch_to_account(target_email, restart_ide=True):
+    """
+    Graceful full-restart profile switch.
+
+    Order matters for data safety: validate everything first, close the IDE and verify a 100%
+    exit, and only then touch the Windows credential. If the IDE refuses to exit, credentials are
+    left untouched so the user is never half-switched.
+    """
     ensure_dirs()
+    if not target_email or not isinstance(target_email, str):
+        return {"ok": False, "error": "Invalid target account identifier"}
+    if is_antigravity_updater_running():
+        return {"ok": False, "error": "Official Antigravity updater is running. Please wait before switching."}
+
     acc_dir = get_account_dir(target_email)
     if not acc_dir:
         return {"ok": False, "error": "Invalid target account identifier"}
-    save_active_credential()
 
     cred_file = os.path.join(acc_dir, "cred.bin")
     if not os.path.exists(cred_file):
@@ -1410,25 +1668,113 @@ def switch_to_account(target_email, restart_ide=False, reload_ls=True):
     except Exception as e:
         return {"ok": False, "error": f"Could not read credential blob: {e}"}
 
-    success = write_windows_credential(CRED_TARGET, blob, user_name=target_email)
-    if not success:
+    # Read the saved Credential Manager metadata BEFORE stopping the IDE.
+    saved_user = ""
+    saved_comment = ""
+    saved_persist = 2
+    meta_file = os.path.join(acc_dir, "meta.json")
+    if os.path.exists(meta_file):
+        try:
+            with open(meta_file, "r", encoding="utf-8") as f:
+                saved_meta = json.load(f)
+            if isinstance(saved_meta, dict):
+                saved_user = saved_meta.get("user_name", "") or ""
+                saved_comment = saved_meta.get("comment", "") or ""
+                try:
+                    saved_persist = int(saved_meta.get("persist", 2) or 2)
+                except (TypeError, ValueError):
+                    saved_persist = 2
+        except Exception:
+            pass
+    if not saved_user:
+        saved_user = target_email
+
+    stopped = stop_antigravity()
+    if not stopped:
+        return {"ok": False, "error": "Antigravity did not exit cleanly; aborted before modifying credentials."}
+
+    # Verified full exit — the only point where the credential is swapped.
+    if not write_windows_credential(
+        CRED_TARGET, blob, user_name=saved_user, comment=saved_comment, persist=saved_persist
+    ):
         return {"ok": False, "error": "Win32 CredWriteW failed"}
 
     atomic_write_text(ACTIVE_FILE, target_email)
-
     clear_session_cache()
-    # Invalidate cache for target
-    with _QUOTA_LOCK:
-        _QUOTA_CACHE.pop(target_email, None)
+    record_switch_timestamp(target_email)
 
-    restarted = False
-    ls_reloaded = False
-    if restart_ide:
-        restarted = restart_antigravity()
-    elif reload_ls:
-        ls_reloaded = reload_language_server()
+    restarted = launch_antigravity() if restart_ide else False
+    return {"ok": True, "active": target_email, "restarted": restarted}
 
-    return {"ok": True, "active": target_email, "restarted": restarted, "ls_reloaded": ls_reloaded}
+
+def sign_out_antigravity(relaunch=True):
+    """
+    Official-login sign-out: close the IDE, remove the Windows credential, forget the active
+    profile, then (optionally) relaunch so the user can log in with another account.
+    """
+    if is_antigravity_updater_running():
+        return {"ok": False, "error": "Official Antigravity updater is running. Please wait."}
+
+    stopped = stop_antigravity()
+    if not stopped:
+        return {"ok": False, "error": "Antigravity did not exit cleanly; sign-out aborted."}
+
+    delete_windows_credential(CRED_TARGET)
+    try:
+        if os.path.exists(ACTIVE_FILE):
+            os.remove(ACTIVE_FILE)
+    except Exception:
+        pass
+    clear_session_cache()
+
+    restarted = launch_antigravity() if relaunch else False
+    return {"ok": True, "restarted": restarted}
+
+
+def detect_legacy_asar_patch(asar_path=None):
+    """
+    Strictly read-only legacy-remnant fingerprint (never writes, patches or launches anything).
+
+    Reports whether an old quota-indicator injection marker is still present in app.asar and
+    whether a legacy drag-daemon process is running, so the UI can recommend a clean reinstall.
+    """
+    path = asar_path or os.path.join(
+        LOCALAPPDATA, "Programs", "Antigravity", "resources", "app.asar"
+    )
+
+    asar_patched = False
+    try:
+        if path and os.path.isfile(path):
+            needle = b"initAntigravityQuotaIndicator"
+            with open(path, "rb") as f:
+                carry = b""
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    window = carry + chunk
+                    if needle in window:
+                        asar_patched = True
+                        break
+                    carry = window[-len(needle):]
+    except Exception:
+        asar_patched = False
+
+    drag_daemon_running = False
+    try:
+        for proc in _list_windows_processes():
+            haystack = "{} {}".format(proc.get("name", "") or "", proc.get("path", "") or "").lower()
+            if "antigravity-drag-daemon.js" in haystack or "antigravity_drag_daemon.pyw" in haystack:
+                drag_daemon_running = True
+                break
+    except Exception:
+        drag_daemon_running = False
+
+    return {
+        "asar_patched": bool(asar_patched),
+        "drag_daemon_running": bool(drag_daemon_running),
+        "detected": bool(asar_patched or drag_daemon_running),
+    }
 
 def get_seconds_until_reset(reset_time_str):
     if not reset_time_str:
@@ -1443,178 +1789,17 @@ def get_seconds_until_reset(reset_time_str):
     except Exception:
         return 999999999
 
-def evaluate_account_recommendations(active_email, accounts, quotas):
-    """
-    Intelligent multi-factor recommendation engine:
-    1. Session Continuity: If active account has healthy quota (5h >= 20% and weekly >= 15%),
-       keep active account as optimal (no disruptive switching recommended).
-    2. Rate Limit Detection: If active account 5h is low (<20%), find the optimal fallback standby.
-    3. Urgency Optimization ("Use-it-before-you-lose-it"): Prioritize standby accounts whose
-       weekly quota resets soonest, provided they have available 5h capacity (>= 20%).
-    4. Cooldown & Duplicate Exclusion: Standbys with 0% 5h quota are marked Cooldown; duplicates are penalized.
-    """
-    if not accounts:
-        return {"best": active_email, "details": {}}
-
-    account_metrics = {}
-    for acc in accounts:
-        q = quotas.get(acc, {})
-        if not q or "error" in q:
-            account_metrics[acc] = {
-                "g5": 0.0, "gw": 0.0, "g5_sec": 999999, "gw_sec": 999999,
-                "gw_delta": "", "is_dup": False, "valid": False
-            }
-            continue
-
-        gemini = q.get("gemini", {})
-        g5_obj = gemini.get("5h", {})
-        gw_obj = gemini.get("weekly", {})
-        has_g5 = isinstance(g5_obj.get("remaining"), (int, float))
-        has_gw = isinstance(gw_obj.get("remaining"), (int, float))
-        g5 = float(g5_obj["remaining"]) if has_g5 else None
-        gw = float(gw_obj["remaining"]) if has_gw else None
-        g5_sec = get_seconds_until_reset(g5_obj.get("resetTime", ""))
-        gw_sec = get_seconds_until_reset(gw_obj.get("resetTime", ""))
-        gw_delta = gw_obj.get("resetDelta", "")
-        is_dup = bool(q.get("is_duplicate", False))
-
-        account_metrics[acc] = {
-            "g5": g5,
-            "gw": gw,
-            "has_g5": has_g5,
-            "has_gw": has_gw,
-            "g5_sec": g5_sec,
-            "gw_sec": gw_sec,
-            "gw_delta": gw_delta,
-            "is_dup": is_dup,
-            "valid": True
-        }
-
-    # 1. Check if active account is healthy (only enforce thresholds on buckets actually reported)
-    active_m = account_metrics.get(active_email, {"g5": None, "gw": None, "has_g5": False, "has_gw": False})
-    if active_m.get("has_g5") and active_m.get("has_gw"):
-        active_is_healthy = active_m["g5"] >= 20.0 and active_m["gw"] >= 15.0
-    elif active_m.get("has_g5"):
-        active_is_healthy = active_m["g5"] >= 20.0
-    elif active_m.get("has_gw"):
-        active_is_healthy = active_m["gw"] >= 15.0
-    else:
-        active_is_healthy = False
-
-    best_acc = active_email
-    best_fallback = None
-    best_fallback_score = -999.0
-
-    # Evaluate standbys
-    for acc in accounts:
-        if acc == active_email:
-            continue
-        m = account_metrics.get(acc, {})
-        if not m.get("valid") or m.get("is_dup"):
-            continue
-        has_g5 = m.get("has_g5", False)
-        has_gw = m.get("has_gw", False)
-        if not has_g5 and not has_gw:
-            continue
-        m_g5 = m.get("g5") if has_g5 else m.get("gw")
-        m_gw = m.get("gw") if has_gw else m_g5
-        if (has_g5 and m_g5 < 20.0) or (not has_g5 and m_gw < 15.0):
-            continue  # Not enough capacity
-
-        # Standby score: capacity + reset urgency bonus
-        score = (m_g5 * 0.4) + (m_gw * 0.3)
-        if m["gw_sec"] < 2 * 86400:     # Resets within 2 days
-            score += 35.0
-        elif m["gw_sec"] < 4 * 86400:   # Resets within 4 days
-            score += 20.0
-        elif m["gw_sec"] < 6 * 86400:   # Resets within 6 days
-            score += 10.0
-
-        if score > best_fallback_score:
-            best_fallback_score = score
-            best_fallback = acc
-
-    if not active_is_healthy and best_fallback:
-        best_acc = best_fallback
-
-    # Build per-account recommendation details
-    details = {}
-    for acc in accounts:
-        is_active = (acc == active_email)
-        m = account_metrics.get(acc, {})
-
-        if is_active:
-            if active_is_healthy:
-                status = "active"
-                badge_label = "Active"
-                badge_color = "emerald"
-                reason = "Active • Quota Healthy"
-            else:
-                status = "active_low"
-                badge_label = "Active (Low)"
-                badge_color = "amber"
-                reason = "Quota Low • Switch Recommended"
-        elif acc == best_fallback and not active_is_healthy:
-            status = "recommended"
-            badge_label = "Recommended"
-            badge_color = "blue"
-            urgency_str = f"Resets in {m['gw_delta']}" if m.get("gw_delta") else "Optimal Quota"
-            reason = f"Best Fallback • {urgency_str}"
-        elif m.get("has_g5") and m.get("g5", 100.0) <= 0.0:
-            status = "cooldown"
-            badge_label = "Cooldown"
-            badge_color = "amber"
-            reason = "5h Cycle Depleted"
-        else:
-            status = "standby"
-            badge_label = "Standby"
-            badge_color = "gray"
-            urgency_str = f"Resets in {m['gw_delta']}" if m.get("gw_delta") else "Ready"
-            reason = f"Standby • {urgency_str}"
-
-        details[acc] = {
-            "status": status,
-            "badge_label": badge_label,
-            "badge_color": badge_color,
-            "reason": reason,
-            "is_best": (acc == best_acc)
-        }
-
-    return {"best": best_acc, "details": details}
-
-def score_account(quota_data):
-    if not quota_data or "error" in quota_data:
-        return -1.0
-    gemini = quota_data.get("gemini", {})
-    claude = quota_data.get("claude", {})
-    g5_val = gemini.get("5h", {}).get("remaining")
-    gw_val = gemini.get("weekly", {}).get("remaining")
-    has_g5 = isinstance(g5_val, (int, float))
-    has_gw = isinstance(gw_val, (int, float))
-    if not has_g5 and not has_gw:
-        return 0.0
-    g5 = float(g5_val) if has_g5 else float(gw_val)
-    gw = float(gw_val) if has_gw else g5
-    c5 = float(claude.get("5h", {}).get("remaining", 0.0))
-    cw = float(claude.get("weekly", {}).get("remaining", 0.0))
-    if (has_g5 and g5 < 10.0) or (not has_g5 and gw < 10.0):
-        return 0.0
-    gw_sec = get_seconds_until_reset(gemini.get("weekly", {}).get("resetTime", ""))
-    urgency = 0.0
-    if gw_sec < 2 * 86400:
-        urgency = 25.0
-    elif gw_sec < 4 * 86400:
-        urgency = 15.0
-    return (g5 * 0.4) + (gw * 0.3) + (c5 * 0.2) + (cw * 0.1) + urgency
 
 if __name__ == "__main__":
-    print("Testing Parallel Quota Fetcher...")
+    print("Testing sequential quota fetch (active account only, no parallel RPCs)...")
     accs = get_saved_accounts()
     print("Accounts:", accs)
+    active = get_active_email(allow_cred_read=True)
+    print("Active:", active)
     t0 = time.time()
-    res = fetch_all_quotas_parallel(accs, force_refresh=True)
+    res = fetch_active_quota(active, force_refresh=True)
     t1 = time.time()
-    print(f"Parallel fetch took {t1 - t0:.2f} seconds!")
+    print(f"Active quota fetch took {t1 - t0:.2f} seconds!")
     for a, q in res.items():
         if "error" in q:
             print(f"  {a}: Error = {q['error']}")

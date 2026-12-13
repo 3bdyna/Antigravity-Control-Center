@@ -1,0 +1,421 @@
+"""Unit tests for safety hardening: zero-polling Safe Mode, circuit breakers, graceful switching, and legacy patch detection."""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+import app
+import switcher
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class TestSwitcherSafeRestartAndLifecycle(unittest.TestCase):
+    """Verify clean PyInstaller-free relaunch environment, graceful-first stop, and safe switch/sign-out ordering."""
+
+    def test_build_clean_launch_env_scrubs_pyinstaller_and_qt_pollution(self):
+        fake_cc = r"C:\Users\tester\AppData\Local\Programs\AntigravityControlCenter"
+        fake_meipass = os.path.join(fake_cc, "_internal")
+        polluted = {
+            "PATH": os.pathsep.join([
+                r"C:\Users\tester\AppData\Roaming\Antigravity\bin",
+                os.path.join(fake_meipass, "PyQt5", "Qt5", "bin"),
+                fake_meipass,
+                r"C:\Windows\System32",
+            ]),
+            "QT_PLUGIN_PATH": os.path.join(fake_meipass, "PyQt5", "Qt5", "plugins"),
+            "QML2_IMPORT_PATH": os.path.join(fake_meipass, "PyQt5", "Qt5", "qml"),
+            "_PYI_ARCHIVE_FILE": os.path.join(fake_cc, "AntigravityControlCenter.exe"),
+            "_MEIPASS": fake_meipass,
+            "PYTHONHOME": fake_meipass,
+            "PYTHONPATH": fake_cc,
+            "PYTHONUTF8": "1",
+            "SSL_CERT_FILE": os.path.join(fake_meipass, "cacert.pem"),
+            "USERPROFILE": r"C:\Users\tester",
+        }
+
+        with mock.patch.object(sys, "frozen", True, create=True), \
+             mock.patch.object(sys, "_MEIPASS", fake_meipass, create=True), \
+             mock.patch.object(sys, "executable", os.path.join(fake_cc, "AntigravityControlCenter.exe")):
+            clean = switcher.build_clean_launch_env(polluted)
+
+        for key in (
+            "QT_PLUGIN_PATH",
+            "QML2_IMPORT_PATH",
+            "_PYI_ARCHIVE_FILE",
+            "_MEIPASS",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONUTF8",
+            "SSL_CERT_FILE",
+        ):
+            self.assertNotIn(key, clean, f"{key} should be stripped from Antigravity launch env")
+
+        self.assertEqual(clean["USERPROFILE"], r"C:\Users\tester")
+        path_entries = clean["PATH"].split(os.pathsep)
+        self.assertIn(r"C:\Users\tester\AppData\Roaming\Antigravity\bin", path_entries)
+        self.assertIn(r"C:\Windows\System32", path_entries)
+        for seg in path_entries:
+            self.assertNotIn("antigravitycontrolcenter", seg.lower())
+
+    def test_collect_descendant_pids_excludes_control_center(self):
+        procs = [
+            {"pid": 100, "ppid": 1, "name": "Antigravity.exe"},
+            {"pid": 200, "ppid": 100, "name": "language_server.exe"},
+            {"pid": 201, "ppid": 200, "name": "node.exe"},
+            {"pid": 202, "ppid": 201, "name": "node.exe"},
+            {"pid": 203, "ppid": 200, "name": "cmd.exe"},
+            {"pid": 204, "ppid": 203, "name": "Antigravity.exe"},
+            {"pid": 999, "ppid": 200, "name": "AntigravityControlCenter.exe"},
+        ]
+        desc = switcher._collect_descendant_pids(procs, {200}, {999})
+        self.assertEqual(set(desc), {201, 202, 203, 204})
+        self.assertNotIn(999, desc)
+        self.assertNotIn(100, desc)
+
+    def test_stop_antigravity_attempts_graceful_close_before_force(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(switcher.os, "name", "nt"), \
+             mock.patch.object(switcher.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(switcher, "_list_windows_processes", return_value=[]), \
+             mock.patch.object(switcher.time, "sleep"):
+            ok = switcher.stop_antigravity(timeout_sec=1.0, graceful_sec=1.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(calls, [["taskkill", "/IM", "Antigravity.exe"]])
+
+    def test_switch_to_account_stops_and_verifies_exit_before_cred_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            acc_dir = Path(tmp) / "target@example.com"
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "cred.bin").write_bytes(b"encrypted")
+            (acc_dir / "meta.json").write_text(
+                json.dumps({
+                    "email": "target@example.com",
+                    "user_name": "orig-user",
+                    "comment": "Original OS Comment",
+                    "persist": 3,
+                }),
+                encoding="utf-8",
+            )
+            active_file = str(Path(tmp) / "active_email.txt")
+            history_file = str(Path(tmp) / "switch_history.json")
+            events = []
+
+            def fake_stop():
+                events.append("stop")
+                return True
+
+            def fake_write(target, blob, user_name="", comment="", persist=2):
+                events.append(("write", target, user_name, comment, persist))
+                return True
+
+            def fake_launch():
+                events.append("launch")
+                return True
+
+            with mock.patch.object(switcher, "ensure_dirs"), \
+                 mock.patch.object(switcher, "is_antigravity_updater_running", return_value=False), \
+                 mock.patch.object(switcher, "get_account_dir", return_value=str(acc_dir)), \
+                 mock.patch.object(switcher, "read_cred_blob", return_value=b'{"token":{"access_token":"t"}}'), \
+                 mock.patch.object(switcher, "stop_antigravity", side_effect=fake_stop), \
+                 mock.patch.object(switcher, "write_windows_credential", side_effect=fake_write), \
+                 mock.patch.object(switcher, "clear_session_cache", side_effect=lambda: events.append("clear")), \
+                 mock.patch.object(switcher, "launch_antigravity", side_effect=fake_launch), \
+                 mock.patch.object(switcher, "ACTIVE_FILE", active_file), \
+                 mock.patch.object(switcher, "SWITCH_HISTORY_FILE", history_file):
+                res = switcher.switch_to_account("target@example.com", restart_ide=True)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(events[0], "stop")
+            self.assertEqual(events[1], ("write", switcher.CRED_TARGET, "orig-user", "Original OS Comment", 3))
+            self.assertEqual(events[2], "clear")
+            self.assertEqual(events[3], "launch")
+
+            # If Antigravity refuses to exit, credentials MUST NOT be modified.
+            with mock.patch.object(switcher, "ensure_dirs"), \
+                 mock.patch.object(switcher, "is_antigravity_updater_running", return_value=False), \
+                 mock.patch.object(switcher, "get_account_dir", return_value=str(acc_dir)), \
+                 mock.patch.object(switcher, "read_cred_blob", return_value=b'{"token":{"access_token":"t"}}'), \
+                 mock.patch.object(switcher, "stop_antigravity", return_value=False), \
+                 mock.patch.object(switcher, "write_windows_credential") as m_write, \
+                 mock.patch.object(switcher, "launch_antigravity") as m_launch:
+                aborted = switcher.switch_to_account("target@example.com", restart_ide=True)
+
+            self.assertFalse(aborted["ok"])
+            m_write.assert_not_called()
+            m_launch.assert_not_called()
+
+    def test_sign_out_antigravity_stops_before_delete_and_relaunches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_file = Path(tmp) / "active_email.txt"
+            active_file.write_text("user@example.com", encoding="utf-8")
+            events = []
+
+            with mock.patch.object(switcher, "is_antigravity_updater_running", return_value=False), \
+                 mock.patch.object(switcher, "stop_antigravity", side_effect=lambda: (events.append("stop"), True)[1]), \
+                 mock.patch.object(switcher, "delete_windows_credential", side_effect=lambda t: (events.append("delete"), True)[1]), \
+                 mock.patch.object(switcher, "clear_session_cache", side_effect=lambda: events.append("clear")), \
+                 mock.patch.object(switcher, "launch_antigravity", side_effect=lambda: (events.append("launch"), True)[1]), \
+                 mock.patch.object(switcher, "ACTIVE_FILE", str(active_file)):
+                res = switcher.sign_out_antigravity(relaunch=True)
+
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["restarted"])
+            self.assertEqual(events, ["stop", "delete", "clear", "launch"])
+            self.assertFalse(active_file.exists())
+
+            # Abort cleanly if IDE did not exit
+            with mock.patch.object(switcher, "is_antigravity_updater_running", return_value=False), \
+                 mock.patch.object(switcher, "stop_antigravity", return_value=False), \
+                 mock.patch.object(switcher, "delete_windows_credential") as m_del, \
+                 mock.patch.object(switcher, "launch_antigravity") as m_launch:
+                aborted = switcher.sign_out_antigravity(relaunch=True)
+            self.assertFalse(aborted["ok"])
+            m_del.assert_not_called()
+            m_launch.assert_not_called()
+
+    def test_launch_antigravity_uses_exe_dir_cwd_and_clean_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_dir = Path(tmp) / "Antigravity"
+            exe_dir.mkdir(parents=True, exist_ok=True)
+            exe_file = exe_dir / "Antigravity.exe"
+            exe_file.write_bytes(b"stub")
+
+            fake_env = {"PATH": r"C:\Windows\System32"}
+            with mock.patch.object(switcher, "build_clean_launch_env", return_value=fake_env), \
+                 mock.patch.object(switcher.subprocess, "Popen") as mock_popen:
+                ok = switcher.launch_antigravity(str(exe_file))
+
+            self.assertTrue(ok)
+            mock_popen.assert_called_once()
+            self.assertEqual(mock_popen.call_args.args[0], [str(exe_file)])
+            self.assertEqual(mock_popen.call_args.kwargs["cwd"], str(exe_dir))
+            self.assertEqual(mock_popen.call_args.kwargs["env"], fake_env)
+
+
+class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
+    """Verify Safe Mode zero-network/zero-cred guarantees, 403/429 circuit breakers, typed settings, and legacy detection."""
+
+    def test_typed_settings_persistence_never_coerces_off_to_true(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = str(Path(tmp) / "settings.json")
+            with mock.patch.object(app, "SETTINGS_FILE", settings_file), \
+                 mock.patch.object(app, "_SETTINGS_CACHE", None), \
+                 mock.patch.object(app, "ensure_dirs"):
+                defaults = app.load_settings()
+                self.assertEqual(defaults["quota_polling_mode"], "manual_active")
+                self.assertTrue(defaults["enable_floating_hud"])
+
+                updated = app.update_settings({
+                    "quota_polling_mode": "off",
+                    "enable_floating_hud": False,
+                    "hud_x": 140,
+                    "hud_y": 32,
+                })
+                self.assertEqual(updated["quota_polling_mode"], "off")
+                self.assertIs(updated["enable_floating_hud"], False)
+                self.assertEqual(updated["hud_x"], 140)
+                self.assertEqual(updated["hud_y"], 32)
+
+                # Cold reload from disk must preserve exact string enum and ints
+                app._SETTINGS_CACHE = None
+                reloaded = app.load_settings()
+                self.assertEqual(reloaded["quota_polling_mode"], "off")
+                self.assertIs(reloaded["enable_floating_hud"], False)
+                self.assertEqual(reloaded["hud_x"], 140)
+                self.assertEqual(reloaded["hud_y"], 32)
+
+                # Invalid values safely fall back to defaults
+                invalid = app.update_settings({"quota_polling_mode": "bogus_mode", "hud_x": True})
+                self.assertEqual(invalid["quota_polling_mode"], "manual_active")
+                self.assertEqual(invalid["hud_x"], -1)
+
+    def test_local_only_safe_mode_zero_network_and_zero_cred_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active_file = str(Path(tmp) / "missing_active.txt")
+            accounts_dir = str(Path(tmp) / "accounts")
+            os.makedirs(accounts_dir, exist_ok=True)
+            settings_file = str(Path(tmp) / "settings.json")
+
+            handler = object.__new__(app.LocalApiHandler)
+            with mock.patch.object(app, "SETTINGS_FILE", settings_file), \
+                 mock.patch.object(app, "_SETTINGS_CACHE", {"quota_polling_mode": "off", "enable_floating_hud": False, "hud_x": -1, "hud_y": -1, "enable_opencode_tracking": False}), \
+                 mock.patch.object(app.LocalApiHandler, "cached_status", None), \
+                 mock.patch.object(switcher, "ACTIVE_FILE", active_file), \
+                 mock.patch.object(switcher, "ACCOUNTS_DIR", accounts_dir), \
+                 mock.patch.object(switcher, "read_windows_credential") as m_cred, \
+                 mock.patch("urllib.request.urlopen") as m_http, \
+                 mock.patch.object(app, "get_legacy_patch_status", return_value={"asar_patched": False, "drag_daemon_running": False, "detected": False}), \
+                 mock.patch.object(app, "get_token_summary", return_value={"burn_rate": {"tokens_per_min": 0.0, "tokens_per_sec": 0.0}}):
+                payload = handler.build_status_payload(force_refresh=True)
+
+            self.assertEqual(payload["quota_polling_mode"], "off")
+            m_cred.assert_not_called()
+            m_http.assert_not_called()
+
+    def test_manual_active_status_never_polls_google_even_when_uncached(self):
+        handler = object.__new__(app.LocalApiHandler)
+        with mock.patch.object(app, "_SETTINGS_CACHE", {"quota_polling_mode": "manual_active", "enable_floating_hud": True, "hud_x": -1, "hud_y": -1, "enable_opencode_tracking": False}), \
+             mock.patch.object(app.LocalApiHandler, "cached_status", None), \
+             mock.patch.object(app, "get_active_email", return_value="active@example.com"), \
+             mock.patch.object(app, "get_saved_accounts", return_value=["active@example.com", "standby@example.com"]), \
+             mock.patch.object(switcher, "_QUOTA_CACHE", {}), \
+             mock.patch.object(app, "get_cached_quotas", return_value={"active@example.com": {}, "standby@example.com": {}}), \
+             mock.patch.object(app, "load_account_meta", return_value={}), \
+             mock.patch.object(app, "get_legacy_patch_status", return_value={"asar_patched": False, "drag_daemon_running": False, "detected": False}), \
+             mock.patch.object(app, "get_token_summary", return_value={"burn_rate": {"tokens_per_min": 0.0, "tokens_per_sec": 0.0}}), \
+             mock.patch("urllib.request.urlopen") as m_http:
+            payload = handler.build_status_payload(force_refresh=True)
+
+        self.assertEqual(payload["quota_polling_mode"], "manual_active")
+        self.assertEqual(payload["statuses"]["active@example.com"]["badge_label"], "Active")
+        self.assertEqual(payload["statuses"]["standby@example.com"]["badge_label"], "Saved")
+        m_http.assert_not_called()
+
+    def test_forbidden_403_trips_30m_circuit_breaker_without_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            email = "restricted@example.com"
+            acc_dir = Path(tmp) / email
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "cred.bin").write_bytes(b"placeholder")
+            cred_payload = json.dumps({"token": {"access_token": "tok-403"}}).encode("utf-8")
+
+            calls = []
+
+            def fake_urlopen(req, timeout=3.5):
+                calls.append(req.full_url)
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"{}"))
+
+            switcher._FORBIDDEN_COOLDOWN.pop(email, None)
+            switcher._QUOTA_CACHE.pop(email, None)
+            switcher._PROJECT_CACHE[email] = "proj-1"
+            switcher._TIER_CACHE[email] = {"tier_label": "PRO", "tier_name": "Pro"}
+            switcher._TIER_CACHE_TIME[email] = time.time()
+            switcher._RATE_LIMIT_COOLDOWN = 0.0
+            switcher._RATE_LIMIT_STREAK = 0
+
+            with mock.patch.object(switcher, "get_account_dir", return_value=str(acc_dir)), \
+                 mock.patch.object(switcher, "read_cred_blob", return_value=cred_payload), \
+                 mock.patch.object(switcher, "ensure_dirs"), \
+                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                first = switcher.fetch_quota_summary(email, force_refresh=True, allow_live_cred=False)
+                second = switcher.fetch_quota_summary(email, force_refresh=True, allow_live_cred=False)
+
+            self.assertEqual(len(calls), 1, "HTTP 403 must never retry loadCodeAssist or quota endpoints")
+            self.assertIn("403", first.get("error", ""))
+            self.assertIn("403", second.get("error", ""))
+            switcher._FORBIDDEN_COOLDOWN.pop(email, None)
+
+    def test_rate_limit_429_exponential_backoff_applies_to_uncached_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            email = "limited@example.com"
+            acc_dir = Path(tmp) / email
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "cred.bin").write_bytes(b"placeholder")
+            cred_payload = json.dumps({"token": {"access_token": "tok-429"}}).encode("utf-8")
+
+            calls = []
+
+            def fake_urlopen(req, timeout=3.5):
+                calls.append(req.full_url)
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"{}"))
+
+            switcher._FORBIDDEN_COOLDOWN.pop(email, None)
+            switcher._QUOTA_CACHE.pop(email, None)
+            switcher._PROJECT_CACHE[email] = "proj-1"
+            switcher._TIER_CACHE[email] = {"tier_label": "PRO", "tier_name": "Pro"}
+            switcher._TIER_CACHE_TIME[email] = time.time()
+            switcher._RATE_LIMIT_COOLDOWN = 0.0
+            switcher._RATE_LIMIT_STREAK = 0
+
+            with mock.patch.object(switcher, "get_account_dir", return_value=str(acc_dir)), \
+                 mock.patch.object(switcher, "read_cred_blob", return_value=cred_payload), \
+                 mock.patch.object(switcher, "ensure_dirs"), \
+                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                first = switcher.fetch_quota_summary(email, force_refresh=True, allow_live_cred=False)
+                # Immediate second call for an uncached account must be blocked without HTTP traffic
+                second = switcher.fetch_quota_summary("other_uncached@example.com", force_refresh=True, allow_live_cred=False)
+
+            self.assertEqual(len(calls), 1)
+            self.assertIn("429", first.get("error", ""))
+            self.assertIn("429", second.get("error", ""))
+            self.assertEqual(switcher._RATE_LIMIT_STREAK, 1)
+            switcher._RATE_LIMIT_COOLDOWN = 0.0
+            switcher._RATE_LIMIT_STREAK = 0
+
+    def test_expired_token_returns_clear_error_without_oauth_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            email = "expired@example.com"
+            acc_dir = Path(tmp) / email
+            acc_dir.mkdir(parents=True, exist_ok=True)
+            (acc_dir / "cred.bin").write_bytes(b"placeholder")
+            cred_payload = json.dumps({
+                "token": {
+                    "access_token": "tok-old",
+                    "expires_at": int(time.time()) - 3600,
+                }
+            }).encode("utf-8")
+
+            switcher._FORBIDDEN_COOLDOWN.pop(email, None)
+            switcher._RATE_LIMIT_COOLDOWN = 0.0
+
+            with mock.patch.object(switcher, "get_account_dir", return_value=str(acc_dir)), \
+                 mock.patch.object(switcher, "read_cred_blob", return_value=cred_payload), \
+                 mock.patch.object(switcher, "ensure_dirs"), \
+                 mock.patch("urllib.request.urlopen") as m_http:
+                res = switcher.fetch_quota_summary(email, force_refresh=True, allow_live_cred=False)
+
+            self.assertIn("expired", res.get("error", "").lower())
+            m_http.assert_not_called()
+
+    def test_read_only_legacy_asar_patch_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_asar = Path(tmp) / "clean.asar"
+            clean_bytes = b"ELECTRON_STOCK_ARCHIVE_CONTENT"
+            clean_asar.write_bytes(clean_bytes)
+
+            patched_asar = Path(tmp) / "patched.asar"
+            patched_bytes = b"HEADER" + b"initAntigravityQuotaIndicator" + b"TAIL"
+            patched_asar.write_bytes(patched_bytes)
+
+            with mock.patch.object(switcher, "_list_windows_processes", return_value=[]):
+                clean_res = switcher.detect_legacy_asar_patch(str(clean_asar))
+                patched_res = switcher.detect_legacy_asar_patch(str(patched_asar))
+
+            self.assertFalse(clean_res["detected"])
+            self.assertFalse(clean_res["asar_patched"])
+            self.assertTrue(patched_res["detected"])
+            self.assertTrue(patched_res["asar_patched"])
+            # Strictly read-only: file bytes must remain untouched
+            self.assertEqual(clean_asar.read_bytes(), clean_bytes)
+            self.assertEqual(patched_asar.read_bytes(), patched_bytes)
+
+    def test_frontend_js_syntax_and_chromium83_guardrails(self):
+        js_path = REPO_ROOT / "static" / "app.js"
+        js_src = js_path.read_text(encoding="utf-8")
+        for forbidden in ("replaceAll(", "structuredClone(", "Object.hasOwn(", "/api/enroll", "/api/toggle-autopilot", "fetchStatus(true)"):
+            self.assertNotIn(forbidden, js_src, f"static/app.js must not contain {forbidden!r}")
+
+        node = shutil.which("node")
+        if node:
+            res = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, f"static/app.js failed node --check: {res.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()
