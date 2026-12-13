@@ -2521,7 +2521,7 @@ def _run_daemon_inner():
             self.account_lbl = QLabel("--")
             self.account_lbl.setObjectName("hudAccount")
 
-            self.control_btn = QPushButton("Control")
+            self.control_btn = QPushButton("Open")
             self.control_btn.setObjectName("hudControl")
             self.control_btn.setCursor(Qt.PointingHandCursor)
             self.control_btn.setToolTip("Open the Control Center window")

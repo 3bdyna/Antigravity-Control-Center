@@ -3920,12 +3920,12 @@ async function loadAnalytics() {
           modePill.style.borderColor = 'var(--sage-border)';
           modePill.style.backgroundColor = 'var(--sage-bg)';
         } else if (mode === 'active_auto_5m') {
-          modePill.innerText = 'Live Active (CLI) · ~45s';
+          modePill.innerText = 'Live Active (CLI) · ~1.5/10 Risk';
           modePill.style.color = 'var(--amber-text)';
           modePill.style.borderColor = 'var(--amber-border)';
           modePill.style.backgroundColor = 'var(--amber-bg)';
         } else {
-          modePill.innerText = 'Manual Active · ~2.5/10 Risk';
+          modePill.innerText = 'Manual Active · ~1.0/10 Risk';
           modePill.style.color = 'var(--text-primary)';
           modePill.style.borderColor = 'var(--border-strong)';
           modePill.style.backgroundColor = 'var(--bg-well)';
@@ -3971,11 +3971,11 @@ async function loadAnalytics() {
         } else if (mode === 'active_auto_5m') {
           compactDot.style.backgroundColor = 'var(--amber-text)';
           compactLabel.innerText = 'Live Active';
-          if (compactPill) compactPill.title = 'Live Active (~45s + post-turn via official agy CLI · active account only) — click to switch Safety Mode';
+          if (compactPill) compactPill.title = 'Live Active (~1.5/10 risk · ~45s + post-turn via official agy CLI · active account only) — click to switch Safety Mode';
         } else {
           compactDot.style.backgroundColor = 'var(--accent)';
           compactLabel.innerText = 'Manual Active';
-          if (compactPill) compactPill.title = 'Manual Active (~2.5/10 risk · refresh on demand only) — click to switch Safety Mode';
+          if (compactPill) compactPill.title = 'Manual Active (~1.0/10 risk · official agy CLI on demand only) — click to switch Safety Mode';
         }
       }
       syncSafetyModePickerVisibility();

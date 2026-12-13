@@ -30,11 +30,11 @@ On your first launch, the **Accounts** tab presents all 3 safety tiers up front;
 
 | Mode | Setting Value | Est. ToS Risk | Outbound Google Calls | Best For |
 | --- | --- | --- | --- | --- |
-| **Local-Only Safe** | `off` | **~0.5 / 10** | **Zero** (0 API calls, 0 Credential Manager reads) | Maximum safety — offline token/session analytics, heatmaps, exports, OpenCode Go telemetry, and Local Mode HUD only. |
-| **Manual Active** *(Default / Recommended)* | `manual_active` | **~2.5 / 10** | **On-demand only** (active account when you click **Refresh**) | Balanced everyday use — zero background polling, with 401 stop-on-expiry, 30m 403 cooldowns, and exponential 429 backoff. |
-| **Auto Active (5m)** | `active_auto_5m` | **~3.5 / 10** | **Active account only**, every ~5 min while the window is open | Live dashboard monitoring without ever polling inactive accounts. |
+| **Local-Only Safe** | `off` | **~0.5 / 10** | **Zero** (0 CLI/API calls, 0 Credential Manager reads) | Maximum safety — offline token/session analytics, heatmaps, exports, OpenCode Go telemetry, and Local Mode HUD only. |
+| **Manual Active** *(Default / Recommended)* | `manual_active` | **~1.0 / 10** | **On-demand only** via official `agy usage --json` CLI when you click **Refresh** | Balanced everyday use — zero background polling, zero OAuth minting, with 401/403/429 circuit breakers. |
+| **Live Active (CLI)** | `active_auto_5m` | **~1.5 / 10** | **Active account only** via official `agy usage --json` (~45s visible + post-turn, 5m idle backoff) | Real-time Mini-HUD & dashboard quota tracking at minimal risk without ever polling inactive accounts. |
 
-> *Risk ratings are realistic estimates for normal single/occasional account use — rapidly hopping between multiple accounts on one IP raises Google account-policy risk regardless of which polling mode you select.*
+> *Risk ratings assume Google's official `agy` CLI is installed (~2.5–3.5/10 if falling back without `agy`) and normal usage — rapidly hopping between multiple accounts on one IP raises Google account-policy risk regardless of which polling mode you select.*
 
 ### ✅ What is 100% local, offline, and ToS-neutral
 
@@ -48,7 +48,7 @@ On your first launch, the **Accounts** tab presents all 3 safety tiers up front;
 
 ### ⚠️ What carries residual Google Terms of Service risk
 
-- **Optional quota checks (`Manual Active` / `Auto Active`):** When enabled, Control Center queries Google's internal quota endpoints using your **already signed-in active IDE session token**. These are undocumented internal endpoints, not a public Google API.
+- **Optional quota checks (`Manual Active` / `Live Active (CLI)`):** When enabled, Control Center prefers Google's unmodified official `agy usage --json` CLI (handling auth and token renewal natively with zero embedded `CLIENT_SECRET`). Only if `agy` is not installed does it fall back to querying internal quota endpoints with your already signed-in active IDE session token.
 - **Switching between multiple Google accounts:** Managing multiple accounts on one machine is governed by Google's account policies. Rapidly hopping between accounts to bypass rate limits can result in throttling, restrictions, or suspension.
 
 ### 🛑 What this app deliberately does **not** do
@@ -65,7 +65,7 @@ On your first launch, the **Accounts** tab presents all 3 safety tiers up front;
 
 Rate-limit ceilings and reset windows are invisible until you hit them. Control Center runs as a lightweight Windows tray daemon (`~20–30 MB` RAM) with an on-demand `PyQtWebEngine` dashboard that releases **100% of Chromium memory** when minimized, plus a compact native Mini-HUD anchored to the IDE without ever patching it.
 
-- **First-Page 3-Mode Safety Selector:** Choose **Local-Only Safe**, **Manual Active**, or **Auto Active (5m)** directly from the top of the **Accounts** page so you always know whether outbound quota checks are off, manual, or active-only.
+- **First-Page 3-Mode Safety Selector:** Choose **Local-Only Safe**, **Manual Active**, or **Live Active (CLI)** directly from the top of the **Accounts** page so you always know whether outbound quota checks are off, manual, or live active-only via official `agy usage --json`.
 - **Clean Sign-Out Profile Switching:** Enroll an account by clicking **Clean Sign-Out** and signing in through Google's **official Antigravity login screen**; Control Center snapshots the resulting local profile. Switching performs a **graceful full restart** — clean IDE shutdown, atomic DPAPI-encrypted profile swap, clean relaunch — and aborts safely if the official Antigravity updater is running.
 - **On-Demand Quota Monitoring:** Quotas are cached locally (`quotas_cache.json`) and rendered as **5-hour cycle** and **weekly** bars for **Gemini** and **Claude & GPT** with reset countdowns, backed by 401 stop-on-expiry, 30-minute 403 cooldowns, and exponential 429 backoff.
 - **Anchored Floating Mini-HUD (Chromium-Free):** A compact **232px 2-row native Qt sidebar card** anchored above Antigravity's bottom-left Settings area, following window move/resize/focus events at zero lag via out-of-context `WinEventHook` and auto-hiding when minimized, occluded, or resized too small. Freely draggable to re-anchor anywhere on the IDE window.

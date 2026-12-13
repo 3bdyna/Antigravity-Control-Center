@@ -172,9 +172,9 @@
                 <span class="safety-mode-title">Manual Active</span>
                 <span class="safety-mode-rec">Rec</span>
               </span>
-              <span class="safety-mode-tag safety-tag-manual">Risk ~2.5/10</span>
+              <span class="safety-mode-tag safety-tag-manual">Risk ~1.0/10</span>
             </div>
-            <div class="safety-mode-desc">Checks active account only when you click Refresh. No background polling.</div>
+            <div class="safety-mode-desc">Checks active account via official agy CLI only when you click Refresh. No background polling.</div>
           </button>
 
           <button type="button" id="safety-mode-btn-active_auto_5m" data-safety-mode="active_auto_5m" role="radio" aria-checked="false" onclick="selectSafetyModeFromCard('active_auto_5m')" class="safety-mode-btn">
@@ -183,14 +183,14 @@
                 <span class="safety-mode-dot" aria-hidden="true"></span>
                 <span class="safety-mode-title">Live Active (CLI)</span>
               </span>
-              <span class="safety-mode-tag safety-tag-auto">Risk ~3.5/10</span>
+              <span class="safety-mode-tag safety-tag-auto">Risk ~1.5/10</span>
             </div>
-            <div class="safety-mode-desc">Live ~45s + post-turn refresh via official agy CLI. Never polls inactive accounts.</div>
+            <div class="safety-mode-desc">Live ~45s + post-turn refresh via official agy CLI (5m idle backoff). Never polls inactive accounts.</div>
           </button>
         </div>
 
         <div class="text-[10px] font-mono swiss-text-muted leading-snug">
-          Realistic ToS estimates for normal usage &mdash; rapid multi-account hopping on one IP raises risk regardless of mode.
+          Uses Google&rsquo;s official <code>agy usage --json</code> CLI when installed (zero OAuth minting). Rapid multi-account hopping on one IP raises risk regardless of mode.
         </div>
       </div>
 
@@ -1058,9 +1058,9 @@
           <div class="space-y-1">
             <label class="swiss-micro-label" for="settings-quota-mode">Quota Refresh Mode</label>
             <select id="settings-quota-mode" onchange="updateQuotaPollingMode(this.value)" class="swiss-select w-full h-7 text-xs">
-              <option value="off">Local-Only Safe Mode (0 Google API · ~0.5/10 risk)</option>
-              <option value="manual_active" selected>Manual Active Only (Recommended · ~2.5/10 risk)</option>
-              <option value="active_auto_5m">Live Active (~45s + post-turn via official agy CLI)</option>
+              <option value="off">Local-Only Safe Mode (0 Google calls · ~0.5/10 risk)</option>
+              <option value="manual_active" selected>Manual Active via Official CLI (Recommended · ~1.0/10 risk)</option>
+              <option value="active_auto_5m">Live Active via Official CLI (~45s + post-turn · ~1.5/10 risk)</option>
             </select>
             <div class="text-[10px] swiss-text-muted font-mono leading-relaxed">
               Local-Only makes zero Google requests. Manual checks refresh the active account only when you ask.
