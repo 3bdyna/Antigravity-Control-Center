@@ -22,7 +22,9 @@ if sys.platform == 'win32':
                 kernel32.SetStdHandle(std_id, h_nul)
     except Exception:
         pass
+import gc
 import gzip
+import hashlib
 import json
 import queue
 import time
@@ -80,6 +82,7 @@ from switcher import (
     SWITCHER_DIR,
     ACTIVE_FILE,
 )
+import token_tracker as _token_tracker_mod
 from token_tracker import (
     BackgroundTokenWatcher,
     get_token_summary,
@@ -97,6 +100,7 @@ from token_tracker import (
     get_agy_fast_stats,
     is_ai_generating
 )
+_ORIG_GET_TOKEN_SUMMARY = get_token_summary
 from ui_html import load_static_bytes
 from version import APP_VERSION, GITHUB_REPO, is_frozen, updates_dir, cleanup_old_installers
 import updater
@@ -176,6 +180,10 @@ _SSE_LOCK = threading.Lock()
 _SSE_CLIENTS = []
 _UI_SSE_CLIENTS = set()
 _SHOW_ACK = threading.Event()
+
+_IDLE_RECLAIM_LOCK = threading.Lock()
+_IDLE_RECLAIM_TIMER = None
+_IDLE_RECLAIM_DELAY_SEC = 45.0
 
 SETTINGS_FILE = os.path.join(SWITCHER_DIR, "settings.json")
 _SETTINGS_LOCK = threading.Lock()
@@ -542,6 +550,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
     _tailwind_bytes = None
     _static_cache = {}
     _static_gzip_cache = {}
+    _static_etag_cache = {}
 
     def log_message(self, format, *args):
         pass  # Suppress default noisy console logs
@@ -596,6 +605,18 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_static(self, key, raw_bytes, content_type, cache_control="public, max-age=86400"):
+        etag = LocalApiHandler._static_etag_cache.get(key)
+        if etag is None:
+            etag = '"' + hashlib.sha256(raw_bytes).hexdigest()[:16] + '"'
+            LocalApiHandler._static_etag_cache[key] = etag
+        if_none_match = (self.headers.get("If-None-Match") or "").strip()
+        if if_none_match and (if_none_match == etag or if_none_match == f"W/{etag}"):
+            self.send_response(304)
+            self.send_header("ETag", etag)
+            if cache_control:
+                self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+            return
         accept_enc = self.headers.get("Accept-Encoding", "")
         use_gzip = "gzip" in accept_enc and len(raw_bytes) > 1024
         if use_gzip:
@@ -609,6 +630,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", etag)
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
@@ -638,7 +660,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             body = self._get_static_asset("index.html")
             if body is not None:
-                self.send_static("index.html", body, "text/html; charset=utf-8", cache_control="no-store, no-cache, must-revalidate")
+                self.send_static("index.html", body, "text/html; charset=utf-8", cache_control="public, max-age=300, must-revalidate")
                 return
 
         if path == "/static/tailwind.css":
@@ -650,13 +672,13 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         if path == "/static/styles.css":
             body = self._get_static_asset("styles.css")
             if body is not None:
-                self.send_static("styles.css", body, "text/css; charset=utf-8", cache_control="no-store, no-cache, must-revalidate")
+                self.send_static("styles.css", body, "text/css; charset=utf-8", cache_control="public, max-age=300, must-revalidate")
                 return
 
         if path == "/static/app.js":
             body = self._get_static_asset("app.js")
             if body is not None:
-                self.send_static("app.js", body, "application/javascript; charset=utf-8", cache_control="no-store, no-cache, must-revalidate")
+                self.send_static("app.js", body, "application/javascript; charset=utf-8", cache_control="public, max-age=300, must-revalidate")
                 return
 
         if path == "/static/app_icon.png":
@@ -705,6 +727,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                 _SSE_CLIENTS.append(client_q)
                 if is_ui_ctrl:
                     _UI_SSE_CLIENTS.add(client_q)
+            _cancel_idle_memory_reclaim()
             try:
                 self.wfile.write(b": connected\n\n")
                 self.wfile.flush()
@@ -723,6 +746,9 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                     if client_q in _SSE_CLIENTS:
                         _SSE_CLIENTS.remove(client_q)
                     _UI_SSE_CLIENTS.discard(client_q)
+                    no_clients = not _SSE_CLIENTS
+                if no_clients:
+                    _schedule_idle_memory_reclaim()
             return
 
         if path == "/api/ping":
@@ -1485,9 +1511,14 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         burn_rate_val = 0.0
         burn_rate_sec = 0.0
         try:
-            tok_sum = get_token_summary(time_range="today", account=active)
-            burn_rate_val = tok_sum.get("burn_rate", {}).get("tokens_per_min", 0.0)
-            burn_rate_sec = tok_sum.get("burn_rate", {}).get("tokens_per_sec", 0.0)
+            fast_br_fn = getattr(_token_tracker_mod, "get_burn_rate_fast", None)
+            if get_token_summary is _ORIG_GET_TOKEN_SUMMARY and callable(fast_br_fn):
+                br = fast_br_fn(account=active) or {}
+            else:
+                tok_sum = get_token_summary(time_range="today", account=active) or {}
+                br = tok_sum.get("burn_rate", {}) if isinstance(tok_sum, dict) else {}
+            burn_rate_val = br.get("tokens_per_min", 0.0)
+            burn_rate_sec = br.get("tokens_per_sec", 0.0)
         except Exception:
             pass
 
@@ -1636,13 +1667,156 @@ def release_ui_mutex():
 
 
 def _trim_working_set():
-    """Trims idle pages from the daemon working set on Windows (~20-30 MB in tray)."""
+    """Trims idle pages from the current process working set on 64-bit Windows."""
     if os.name == "nt":
         try:
             import ctypes
-            ctypes.windll.psapi.EmptyWorkingSet(ctypes.windll.kernel32.GetCurrentProcess())
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            psapi = ctypes.windll.psapi
+            psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+            psapi.EmptyWorkingSet.restype = wintypes.BOOL
+            psapi.EmptyWorkingSet(k32.GetCurrentProcess())
         except Exception:
             pass
+
+
+def _trim_process_tree_working_set():
+    """Trims working set of the current process and all descendant processes (e.g. QtWebEngineProcess)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        psapi = ctypes.windll.psapi
+        psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+        psapi.EmptyWorkingSet.restype = wintypes.BOOL
+
+        my_pid = os.getpid()
+        parent_map = {}
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if snap and snap != wintypes.HANDLE(-1).value:
+            try:
+                entry = _PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+                if k32.Process32FirstW(snap, ctypes.byref(entry)):
+                    while True:
+                        parent_map.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                        if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                            break
+            finally:
+                k32.CloseHandle(snap)
+
+        descendants = []
+        stack = list(parent_map.get(my_pid, []))
+        seen = {my_pid}
+        while stack:
+            cid = stack.pop()
+            if cid in seen:
+                continue
+            seen.add(cid)
+            descendants.append(cid)
+            stack.extend(parent_map.get(cid, []))
+
+        for cid in descendants:
+            h = k32.OpenProcess(0x0500, False, cid)  # PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION
+            if h:
+                try:
+                    psapi.EmptyWorkingSet(h)
+                finally:
+                    k32.CloseHandle(h)
+    except Exception:
+        pass
+    _trim_working_set()
+
+
+def _cancel_idle_memory_reclaim():
+    """Cancel any pending post-UI idle cache eviction when a UI client reconnects."""
+    global _IDLE_RECLAIM_TIMER
+    with _IDLE_RECLAIM_LOCK:
+        if _IDLE_RECLAIM_TIMER is not None:
+            try:
+                _IDLE_RECLAIM_TIMER.cancel()
+            except Exception:
+                pass
+            _IDLE_RECLAIM_TIMER = None
+
+
+def _perform_idle_memory_reclaim():
+    """Evict heavy analytics caches and trim working set when no UI window is open."""
+    global _IDLE_RECLAIM_TIMER
+    with _IDLE_RECLAIM_LOCK:
+        _IDLE_RECLAIM_TIMER = None
+    with _SSE_LOCK:
+        if _SSE_CLIENTS:
+            return
+    try:
+        if opencode_tracker is not None:
+            evict_oc = getattr(opencode_tracker, "evict_cache", None)
+            if callable(evict_oc):
+                evict_oc()
+    except Exception:
+        pass
+    try:
+        evict_tt = getattr(_token_tracker_mod, "evict_caches", None)
+        if callable(evict_tt):
+            evict_tt()
+    except Exception:
+        pass
+    try:
+        LocalApiHandler._static_cache.clear()
+        LocalApiHandler._static_gzip_cache.clear()
+        LocalApiHandler._static_etag_cache.clear()
+    except Exception:
+        pass
+    try:
+        gc.collect()
+    except Exception:
+        pass
+    _trim_working_set()
+
+
+def _schedule_idle_memory_reclaim(delay=_IDLE_RECLAIM_DELAY_SEC):
+    """Schedule idle cache eviction + 64-bit working set trim after UI closes."""
+    global _IDLE_RECLAIM_TIMER
+    with _IDLE_RECLAIM_LOCK:
+        if _IDLE_RECLAIM_TIMER is not None:
+            try:
+                _IDLE_RECLAIM_TIMER.cancel()
+            except Exception:
+                pass
+        t = threading.Timer(float(delay), _perform_idle_memory_reclaim)
+        t.daemon = True
+        t.name = "IdleMemoryReclaim"
+        _IDLE_RECLAIM_TIMER = t
+        t.start()
 
 
 def is_daemon_alive():
@@ -1752,12 +1926,18 @@ else:
 
 
 def _get_process_basename(pid):
-    """Return lowercase executable basename for a Windows PID (bounded in-memory cache)."""
+    """Return lowercase executable basename for a Windows PID (bounded TTL in-memory cache)."""
     if os.name != "nt" or not pid:
         return ""
+    now_mono = time.monotonic()
     cached = _PID_BASENAME_CACHE.get(pid)
     if cached is not None:
-        return cached
+        if isinstance(cached, tuple) and len(cached) == 2:
+            ts, cname = cached
+            if (now_mono - ts) < 60.0:
+                return cname
+        elif isinstance(cached, str):
+            return cached
     name = ""
     try:
         kernel32 = _hud_ctypes.windll.kernel32
@@ -1772,9 +1952,9 @@ def _get_process_basename(pid):
                 kernel32.CloseHandle(handle)
     except Exception:
         name = ""
-    if len(_PID_BASENAME_CACHE) >= 128:
+    if len(_PID_BASENAME_CACHE) >= 256:
         _PID_BASENAME_CACHE.clear()
-    _PID_BASENAME_CACHE[pid] = name
+    _PID_BASENAME_CACHE[pid] = (now_mono, name)
     return name
 
 
@@ -1999,7 +2179,9 @@ def open_or_restore_ui():
                     pass
                 time.sleep(0.3)
                 _trim_working_set()
+                _schedule_idle_memory_reclaim()
 
+            _cancel_idle_memory_reclaim()
             threading.Thread(target=_watch_ui_exit, args=(proc,), daemon=True).start()
             return True
         except Exception as e:
@@ -2114,29 +2296,22 @@ def _run_daemon_inner():
             except Exception:
                 pass
 
-        token_watcher = BackgroundTokenWatcher(
-            interval_sec=3.0,
-            on_new_events=broadcast_status_event,
-            on_poll_tick=_on_token_poll_tick,
-        )
+        watcher_kwargs = {
+            "interval_sec": 3.0,
+            "on_new_events": broadcast_status_event,
+            "on_poll_tick": _on_token_poll_tick,
+        }
+        try:
+            import inspect
+            sig_params = inspect.signature(BackgroundTokenWatcher.__init__).parameters
+            if "idle_interval_sec" in sig_params and "is_active_fn" in sig_params:
+                watcher_kwargs["idle_interval_sec"] = 12.0
+                watcher_kwargs["is_active_fn"] = lambda: bool(_SSE_CLIENTS) or is_ai_generating()
+        except Exception:
+            pass
+
+        token_watcher = BackgroundTokenWatcher(**watcher_kwargs)
         token_watcher.start()
-
-        def _prewarm_analytics_caches():
-            try:
-                get_agy_fast_stats()
-            except Exception:
-                pass
-            try:
-                get_context_mode_stats()
-            except Exception:
-                pass
-            try:
-                if opencode_tracker is not None and get_setting("enable_opencode_tracking", True):
-                    opencode_tracker.get_opencode_status(enabled=True)
-            except Exception:
-                pass
-
-        threading.Thread(target=_prewarm_analytics_caches, daemon=True, name="AnalyticsCachePrewarm").start()
 
         try:
             cleanup_old_installers()
@@ -2149,7 +2324,11 @@ def _run_daemon_inner():
             except Exception:
                 pass
 
-        time.sleep(1.5)
+        time.sleep(2.5)
+        try:
+            gc.collect()
+        except Exception:
+            pass
         _trim_working_set()
 
     threading.Thread(target=init_background_workers, daemon=True).start()
@@ -2309,7 +2488,7 @@ def _run_daemon_inner():
             self.adjustSize()
 
             self._follow_timer = QTimer(self)
-            self._follow_timer.setInterval(200)
+            self._follow_timer.setInterval(2000)
             self._follow_timer.timeout.connect(self.sync_to_antigravity)
 
         def _install_win_hooks(self):
@@ -2335,7 +2514,7 @@ def _run_daemon_inner():
                                 self._fast_reposition_to_target()
                             return
                         if event == 0x000B:  # EVENT_SYSTEM_MOVESIZEEND
-                            self._follow_timer.setInterval(200)
+                            self._follow_timer.setInterval(2000)
                             self.sync_to_antigravity()
                             return
                         if event in (0x0003, 0x0016, 0x0017):  # FOREGROUND, MINIMIZESTART, MINIMIZEEND
@@ -2482,9 +2661,14 @@ def _run_daemon_inner():
             if target is None:
                 self._target_hwnd = 0
                 self._target_rect = None
+                if self._follow_timer.interval() != 3000:
+                    self._follow_timer.setInterval(3000)
                 if self.isVisible():
                     self.hide()
                 return
+
+            if self._follow_timer.interval() == 3000:
+                self._follow_timer.setInterval(2000)
 
             self._target_hwnd = int(target.get("hwnd") or 0)
             win_rect = target["rect"]
@@ -2835,7 +3019,7 @@ def _run_daemon_inner():
 
     TRAY_ICON.activated.connect(on_tray_activated)
 
-    QTimer.singleShot(1000, _trim_working_set)
+    QTimer.singleShot(3000, _trim_working_set)
 
     log_msg("[Daemon] Entering lightweight tray app.exec_() (Chromium-free, no IDE patching)...")
     exit_code = app.exec_()
@@ -2867,6 +3051,8 @@ def _run_ui_inner():
     flags = [
         "--disable-gpu",
         "--disable-gpu-compositing",
+        "--disable-software-rasterizer",
+        "--disable-dev-shm-usage",
         "--renderer-process-limit=1",
         "--disable-logging",
         "--disable-speech-api",
@@ -2877,8 +3063,8 @@ def _run_ui_inner():
         "--disable-default-apps",
         "--no-first-run",
         "--no-sandbox",
-        "--disable-features=AudioServiceOutOfProcess,TranslateUI",
-        "--js-flags=--max-old-space-size=96",
+        "--disable-features=AudioServiceOutOfProcess,TranslateUI,SpellCheck,MediaRouter,OptimizationHints",
+        "--js-flags=--max-old-space-size=48",
     ]
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(flags)
 
@@ -2977,8 +3163,8 @@ def _run_ui_inner():
             profile = QWebEngineProfile.defaultProfile()
             profile.setCachePath(cache_dir)
             profile.setPersistentStoragePath(cache_dir)
-            profile.setHttpCacheType(QWebEngineProfile.DiskHttpCache)
-            profile.setHttpCacheMaximumSize(8 * 1024 * 1024)
+            profile.setHttpCacheType(QWebEngineProfile.MemoryHttpCache)
+            profile.setHttpCacheMaximumSize(2 * 1024 * 1024)
             profile.downloadRequested.connect(self.on_download_requested)
 
             self.browser = QWebEngineView()
@@ -2990,8 +3176,13 @@ def _run_ui_inner():
             self.interceptor = WindowControlInterceptor(self)
             profile.setUrlRequestInterceptor(self.interceptor)
             self.setCentralWidget(self.browser)
-            self.browser.loadFinished.connect(lambda _ok: self.reveal_window())
+            self.browser.loadFinished.connect(self._on_page_loaded)
             self.browser.load(QUrl(f"http://127.0.0.1:{PORT}"))
+
+            self._mem_trim_timer = QTimer(self)
+            self._mem_trim_timer.setInterval(60000)
+            self._mem_trim_timer.timeout.connect(_trim_process_tree_working_set)
+            self._mem_trim_timer.start()
 
             try:
                 dwm = ctypes.windll.dwmapi
@@ -3005,6 +3196,18 @@ def _run_ui_inner():
 
             # Safety fallback so window always reveals even if loadFinished is delayed
             QTimer.singleShot(250, self.reveal_window)
+
+        def _on_page_loaded(self, _ok):
+            self.reveal_window()
+            QTimer.singleShot(1500, _trim_process_tree_working_set)
+
+        def changeEvent(self, event):
+            super().changeEvent(event)
+            try:
+                if self.isMinimized():
+                    QTimer.singleShot(250, _trim_process_tree_working_set)
+            except Exception:
+                pass
 
         def reveal_window(self):
             if self._revealed:

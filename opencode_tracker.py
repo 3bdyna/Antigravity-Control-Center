@@ -9,6 +9,7 @@ tracker.
 Pure Python standard library only.  The user's database is never written to.
 """
 import calendar
+import gc
 import json
 import math
 import os
@@ -42,11 +43,31 @@ _VALID_STREAM_MAX_SEC = 600.0
 _TIME_RANGES = {"today", "7d", "month", "year", "all"}
 _SCOPES = {"all", "opencode-go", "swarm"}
 
+# Tool records are stored as compact tuples (dicts cost ~2x the RAM).
+_TOOL_NAME = 0
+_TOOL_STATUS = 1
+_TOOL_DURATION = 2
+_TOOL_CALL_ID = 3
+_TOOL_ERROR = 4
+
 _LOCK = threading.RLock()
 _CACHE = {}
 _MODELS_CACHE = {}
 _SUMMARY_CACHE = {}
 _STATUS_CACHE = {}
+_HEATMAP_CACHE = {}
+_HOURLY_CACHE = {}
+_SESSIONS_CACHE = {}
+_LOCAL_GO_CACHE = {}
+_LAST_SIGNATURES = {}
+
+# Derived views are signature-keyed, so they are safe to keep small.
+_DERIVED_CACHE_CAP = 16
+_SUMMARY_CACHE_CAP = 32
+# Active-worker counts move on a minute scale; keep the small Go summary fresh.
+_LOCAL_GO_TTL_SEC = 30.0
+# Coarse clock bucket for views whose result depends on "now" (active windows).
+_NOW_BUCKET_SEC = 60
 
 _GO_USAGE_LOCK = threading.RLock()
 _GO_USAGE_CACHE = {}
@@ -77,16 +98,58 @@ def get_opencode_auth_path(home_dir=None):
     return os.path.join(_home(home_dir), OPENCODE_AUTH_REL)
 
 
+def _cache_store(cache, key, value, cap=_DERIVED_CACHE_CAP):
+    """Insert into a small derived-view cache with FIFO eviction."""
+    cache[key] = value
+    while len(cache) > cap:
+        try:
+            cache.pop(next(iter(cache)))
+        except (StopIteration, KeyError):
+            break
+    return value
+
+
+def _reset_derived_caches():
+    """Drop every signature-keyed derived view.  Callers must hold _LOCK."""
+    _SUMMARY_CACHE.clear()
+    _HEATMAP_CACHE.clear()
+    _HOURLY_CACHE.clear()
+    _SESSIONS_CACHE.clear()
+    _LOCAL_GO_CACHE.clear()
+    _STATUS_CACHE.clear()
+
+
+def _note_signature(db_key, signature):
+    """Invalidate derived views as soon as the database signature moves."""
+    with _LOCK:
+        if _LAST_SIGNATURES.get(db_key) == signature:
+            return False
+        first_seen = db_key not in _LAST_SIGNATURES
+        _LAST_SIGNATURES[db_key] = signature
+        if not first_seen:
+            _reset_derived_caches()
+        return True
+
+
 def clear_cache():
     """Drop all in-memory caches.  Primarily useful for tests."""
     with _LOCK:
         _CACHE.clear()
         _MODELS_CACHE.clear()
-        _SUMMARY_CACHE.clear()
-        _STATUS_CACHE.clear()
+        _LAST_SIGNATURES.clear()
+        _reset_derived_caches()
     with _GO_USAGE_LOCK:
         _GO_USAGE_CACHE.clear()
         _GO_USAGE_CACHE_AT.clear()
+
+
+def evict_cache():
+    """Drop heavy analytics caches but keep the tiny quota snapshot (<2 KB)."""
+    with _LOCK:
+        _CACHE.clear()
+        _MODELS_CACHE.clear()
+        _LAST_SIGNATURES.clear()
+        _reset_derived_caches()
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +258,9 @@ def _connect_ro(db_path):
     try:
         conn.execute("PRAGMA query_only=ON;")
         conn.execute("PRAGMA busy_timeout=3000;")
+        # Keep the footprint flat while scanning a multi-hundred-MB database.
+        conn.execute("PRAGMA cache_size=-512;")
+        conn.execute("PRAGMA mmap_size=0;")
     except sqlite3.Error:
         pass
     conn.row_factory = sqlite3.Row
@@ -219,6 +285,130 @@ def _db_signature(db_path):
 # models.json pricing
 # ---------------------------------------------------------------------------
 
+def _compact_models(raw):
+    """Reduce a raw models.json payload to tiny per-model pricing tuples.
+
+    ``models.json`` is ~5 MB of provider metadata; keeping the parsed dict alive
+    costs ~20 MB of RAM.  Only the context limit plus the four USD/1M prices are
+    ever needed, so the compact form stores just::
+
+        {"__compact__": True,
+         "by_provider": {pid: {mid: (ctx, in, out, cache_r, cache_w)}},
+         "by_model": {mid: (ctx, in, out, cache_r, cache_w)}}
+
+    A tuple starts with ``None`` costs when the model has no ``cost`` block so
+    that ``found`` keeps its original meaning.  Identical tuples are interned
+    while loading, which keeps the whole structure well under 2 MB.
+    """
+    by_provider = {}
+    by_model = {}
+    interned = {}
+    if not isinstance(raw, dict):
+        return {"__compact__": True, "by_provider": by_provider, "by_model": by_model}
+
+    for provider_id, blob in raw.items():
+        if not isinstance(provider_id, str):
+            continue
+        models = _provider_models(blob)
+        if not models:
+            continue
+        bucket = {}
+        for model_id, entry in models.items():
+            if not isinstance(model_id, str) or not isinstance(entry, dict):
+                continue
+            limit = entry.get("limit")
+            cost = entry.get("cost")
+            if not isinstance(limit, dict) and not isinstance(cost, dict):
+                continue
+            ctx = _to_int(limit.get("context"), 0) if isinstance(limit, dict) else 0
+            if ctx < 0:
+                ctx = 0
+            if isinstance(cost, dict):
+                row = (
+                    ctx,
+                    _to_float(cost.get("input"), 0.0),
+                    _to_float(cost.get("output"), 0.0),
+                    _to_float(cost.get("cache_read"), 0.0),
+                    _to_float(cost.get("cache_write"), 0.0),
+                )
+            else:
+                row = (ctx, None, None, None, None)
+            row = interned.setdefault(row, row)
+            bucket[model_id] = row
+            if model_id not in by_model:
+                by_model[model_id] = row
+        if bucket:
+            by_provider[provider_id] = bucket
+    return {"__compact__": True, "by_provider": by_provider, "by_model": by_model}
+
+
+def _compact_models_disk_cache_path():
+    return os.path.join(
+        _home(), ".gemini", "antigravity-switcher", "opencode_models_compact.json"
+    )
+
+
+def _load_compact_models_from_disk(models_path, mtime):
+    """Fast-path loader for the pre-compacted ~40 KB pricing cache (avoids 22 MB JSON spike)."""
+    try:
+        if os.path.abspath(models_path) != os.path.abspath(get_opencode_models_cache_path()):
+            return None
+        cpath = _compact_models_disk_cache_path()
+        if not os.path.isfile(cpath):
+            return None
+        with open(cpath, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if not isinstance(payload, dict) or payload.get("mtime") != mtime:
+            return None
+        if payload.get("source") != os.path.abspath(models_path):
+            return None
+        raw_bp = payload.get("by_provider")
+        raw_bm = payload.get("by_model")
+        if not isinstance(raw_bp, dict) or not isinstance(raw_bm, dict):
+            return None
+        interned = {}
+        by_provider = {}
+        for pid, models_map in raw_bp.items():
+            if not isinstance(models_map, dict):
+                continue
+            bucket = {}
+            for mid, row in models_map.items():
+                if isinstance(row, list) and len(row) == 5:
+                    t = tuple(row)
+                    bucket[mid] = interned.setdefault(t, t)
+            if bucket:
+                by_provider[pid] = bucket
+        by_model = {}
+        for mid, row in raw_bm.items():
+            if isinstance(row, list) and len(row) == 5:
+                t = tuple(row)
+                by_model[mid] = interned.setdefault(t, t)
+        return {"__compact__": True, "by_provider": by_provider, "by_model": by_model}
+    except Exception:
+        return None
+
+
+def _save_compact_models_to_disk(models_path, mtime, compact):
+    try:
+        if os.path.abspath(models_path) != os.path.abspath(get_opencode_models_cache_path()):
+            return
+        cpath = _compact_models_disk_cache_path()
+        cdir = os.path.dirname(cpath)
+        os.makedirs(cdir, exist_ok=True)
+        tmp_path = cpath + f".tmp.{os.getpid()}"
+        payload = {
+            "source": os.path.abspath(models_path),
+            "mtime": mtime,
+            "by_provider": compact.get("by_provider") or {},
+            "by_model": compact.get("by_model") or {},
+        }
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, separators=(",", ":"))
+        os.replace(tmp_path, cpath)
+    except Exception:
+        pass
+
+
 def _load_models(models_path):
     if not models_path:
         return {}
@@ -230,16 +420,21 @@ def _load_models(models_path):
         cached = _MODELS_CACHE.get(models_path)
         if cached and cached[0] == mtime:
             return cached[1]
-    try:
-        with open(models_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if not isinstance(data, dict):
-            data = {}
-    except (OSError, ValueError):
-        data = {}
+    compact = _load_compact_models_from_disk(models_path, mtime)
+    if compact is None:
+        try:
+            with open(models_path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except (OSError, ValueError):
+            raw = {}
+        # Compact immediately, then drop the multi-megabyte raw graph and reclaim arenas.
+        compact = _compact_models(raw)
+        del raw
+        gc.collect()
+        _save_compact_models_to_disk(models_path, mtime, compact)
     with _LOCK:
-        _MODELS_CACHE[models_path] = (mtime, data)
-    return data
+        _MODELS_CACHE[models_path] = (mtime, compact)
+    return compact
 
 
 def _provider_models(provider_blob):
@@ -255,7 +450,11 @@ def _provider_models(provider_blob):
 
 
 def _model_pricing(provider, model, models):
-    """Resolve context limit and USD/1M pricing for a provider/model pair."""
+    """Resolve context limit and USD/1M pricing for a provider/model pair.
+
+    Accepts both the compact ``_load_models`` structure and a legacy raw
+    ``models.json`` dict (tests and third-party callers may pass one directly).
+    """
     provider = provider or ""
     model = model or ""
     result = {
@@ -275,24 +474,56 @@ def _model_pricing(provider, model, models):
     if model and ":" in model:
         candidates.append(model.rsplit(":", 1)[-1])
 
-    entry = None
-    if isinstance(models, dict):
-        provider_blob = models.get(provider)
-        pmodels = _provider_models(provider_blob)
-        for cand in candidates:
-            if cand in pmodels:
-                entry = pmodels.get(cand)
-                break
-        if entry is None:
-            # Search all providers as a fallback (model ids are often unique).
-            for _pid, blob in models.items():
-                other = _provider_models(blob)
-                for cand in candidates:
-                    if cand in other:
-                        entry = other.get(cand)
-                        break
-                if entry is not None:
+    if not isinstance(models, dict):
+        return result
+
+    if models.get("__compact__"):
+        row = None
+        pmodels = (models.get("by_provider") or {}).get(provider) if provider else None
+        if pmodels:
+            for cand in candidates:
+                hit = pmodels.get(cand)
+                if hit is not None:
+                    row = hit
                     break
+        if row is None:
+            by_model = models.get("by_model") or {}
+            for cand in candidates:
+                hit = by_model.get(cand)
+                if hit is not None:
+                    row = hit
+                    break
+        if row is not None:
+            ctx = row[0] or 0
+            if ctx > 0:
+                result["context_limit"] = ctx
+            if row[1] is not None:
+                result["input"] = row[1]
+                result["output"] = row[2] or 0.0
+                result["cache_read"] = row[3] or 0.0
+                result["cache_write"] = row[4] or 0.0
+                result["found"] = True
+        if "deepseek-v4" in model.lower() and not result["found"]:
+            result["context_limit"] = DEEPSEEK_V4_CONTEXT_LIMIT
+        return result
+
+    entry = None
+    provider_blob = models.get(provider)
+    pmodels = _provider_models(provider_blob)
+    for cand in candidates:
+        if cand in pmodels:
+            entry = pmodels.get(cand)
+            break
+    if entry is None:
+        # Search all providers as a fallback (model ids are often unique).
+        for _pid, blob in models.items():
+            other = _provider_models(blob)
+            for cand in candidates:
+                if cand in other:
+                    entry = other.get(cand)
+                    break
+            if entry is not None:
+                break
 
     if isinstance(entry, dict):
         limit = entry.get("limit")
@@ -571,13 +802,13 @@ def _build_tool_v2(row):
     start = _to_int(row["ran"], 0) or _to_int(row["created"], 0)
     end = _to_int(row["completed"], 0)
     duration = end - start if start > 0 and end >= start else None
-    return {
-        "tool": str(row["tool"] or "unknown"),
-        "status": status or "unknown",
-        "duration_ms": duration,
-        "call_id": row["call_id"] or "",
-        "error": status in ("error", "failed"),
-    }
+    return (
+        str(row["tool"] or "unknown"),
+        status or "unknown",
+        duration,
+        row["call_id"] or "",
+        status in ("error", "failed"),
+    )
 
 
 def _build_tool_v1(row):
@@ -589,12 +820,31 @@ def _build_tool_v1(row):
     )
     end = _to_int(row["state_end"], 0) or _to_int(row["time_end"], 0)
     duration = end - start if start > 0 and end >= start else None
+    return (
+        str(row["tool"] or "unknown"),
+        status or "unknown",
+        duration,
+        row["id"] or "",
+        status in ("error", "failed"),
+    )
+
+
+def _tool_view(tool, with_name=False):
+    """Materialize one internally-stored tool tuple for API output."""
+    if with_name:
+        return {
+            "name": tool[_TOOL_NAME],
+            "tool": tool[_TOOL_NAME],
+            "status": tool[_TOOL_STATUS],
+            "duration_ms": tool[_TOOL_DURATION],
+            "call_id": tool[_TOOL_CALL_ID],
+            "error": tool[_TOOL_ERROR],
+        }
     return {
-        "tool": str(row["tool"] or "unknown"),
-        "status": status or "unknown",
-        "duration_ms": duration,
-        "call_id": row["id"] or "",
-        "error": status in ("error", "failed"),
+        "tool": tool[_TOOL_NAME],
+        "status": tool[_TOOL_STATUS],
+        "duration_ms": tool[_TOOL_DURATION],
+        "error": tool[_TOOL_ERROR],
     }
 
 
@@ -602,6 +852,10 @@ def _is_swarm_text(text):
     if not isinstance(text, str):
         return False
     return text.lstrip().startswith(SWARM_MARKER)
+
+
+def _is_swarm_title(title):
+    return str(title or "").strip().lower().startswith(SWARM_PREFIX)
 
 
 # ---------------------------------------------------------------------------
@@ -675,10 +929,10 @@ def _merge_turn(state, turn):
 
 def _merge_tool(state, message_id, tool):
     tools = state["tools"].setdefault(message_id, [])
-    call_id = tool.get("call_id") or ""
+    call_id = tool[_TOOL_CALL_ID]
     if call_id:
         for index, existing in enumerate(tools):
-            if existing.get("call_id") == call_id:
+            if existing[_TOOL_CALL_ID] == call_id:
                 tools[index] = tool
                 return
     tools.append(tool)
@@ -844,11 +1098,9 @@ def _incremental_load(state, conn, tables):
         seen = set()
         unique = []
         for tool in tools:
-            key = (tool.get("call_id"), tool.get("tool"), tool.get("status"),
-                   tool.get("duration_ms"))
-            if key in seen:
+            if tool in seen:
                 continue
-            seen.add(key)
+            seen.add(tool)
             unique.append(tool)
         state["tools"][message_id] = unique
 
@@ -995,9 +1247,27 @@ def _is_session_active(state, session_id, now_ms):
 
 def _active_session_ids(state, turns, now_ms):
     ids = {t["session_id"] for t in turns}
+    if not ids:
+        return set()
     active = set()
     for sid in ids:
-        if _is_session_active(state, sid, now_ms):
+        meta = _session_meta(state, sid)
+        if meta.get("schema") == "v2" and meta.get("idle_outcome") is None:
+            last_seen = max(
+                _to_int(meta.get("time_busy"), 0), _to_int(meta.get("time_updated"), 0)
+            )
+            if last_seen and (now_ms - last_seen) < _ACTIVE_WINDOW_MS:
+                active.add(sid)
+    # One pass over the turn map instead of a full scan per session.
+    stream_cutoff = now_ms - _ACTIVE_STREAM_WINDOW_MS
+    for turn in state["turns"].values():
+        sid = turn["session_id"]
+        if sid in active or sid not in ids:
+            continue
+        if turn.get("completed"):
+            continue
+        created = _to_int(turn.get("created_ms"), 0)
+        if created and created > stream_cutoff:
             active.add(sid)
     return active
 
@@ -1011,13 +1281,8 @@ def _context_limit_for_turn(turn, models):
 # Status
 # ---------------------------------------------------------------------------
 
-def get_opencode_status(enabled=True, db_path=None, models_path=None):
-    """Lightweight detection/status payload.  Never opens SQLite when disabled."""
-    db_path = db_path or get_opencode_db_path()
-    models_path = models_path or get_opencode_models_cache_path()
-    db_exists = os.path.exists(db_path)
-    models_exists = os.path.exists(models_path)
-    result = {
+def _empty_status_payload(enabled, db_exists, models_exists):
+    return {
         "detected": bool(db_exists or models_exists),
         "db_exists": bool(db_exists),
         "enabled": bool(enabled),
@@ -1032,51 +1297,292 @@ def get_opencode_status(enabled=True, db_path=None, models_path=None):
         "last_activity_iso": "",
         "providers": [],
     }
+
+
+def _status_from_state(state):
+    """Status counts derived from a fully loaded in-memory snapshot."""
+    turns = _all_turns(state)
+    unique_sessions = set(state["sessions"].keys())
+    for turn in turns:
+        unique_sessions.add(turn["session_id"])
+
+    providers = set()
+    go_sessions = set()
+    for meta in state["sessions"].values():
+        if meta.get("provider"):
+            providers.add(meta["provider"])
+        if meta.get("provider") == "opencode-go":
+            go_sessions.add(meta["id"])
+    for turn in turns:
+        if turn.get("provider"):
+            providers.add(turn["provider"])
+        if turn.get("provider") == "opencode-go":
+            go_sessions.add(turn["session_id"])
+
+    now_ms = int(time.time() * 1000)
+    active = _active_session_ids(state, turns, now_ms)
+    last_ms = max([_to_int(t.get("created_ms"), 0) for t in turns] + [0])
+    return {
+        "has_data": bool(turns) or bool(unique_sessions),
+        "total_sessions": len(unique_sessions),
+        "v2_sessions": len(state["v2_sessions"]),
+        "v1_sessions": len(state["v1_sessions"] - state["v2_sessions"]),
+        "go_sessions": len(go_sessions),
+        "swarm_sessions": len(state["swarm_sessions"]),
+        "total_turns": len(turns),
+        "active_workers": len(active),
+        "last_activity_iso": _ms_to_iso(last_ms),
+        "providers": sorted(providers),
+    }
+
+
+_V2_STATUS_TURN_SQL = """
+    SELECT session_id,
+           json_extract(data, '$.model.providerID') AS provider,
+           COUNT(*) AS turns,
+           MIN(COALESCE(NULLIF(json_extract(data, '$.time.created'), 0), time_created)) AS first_ms,
+           MAX(COALESCE(NULLIF(json_extract(data, '$.time.created'), 0), time_created)) AS last_ms,
+           SUM(CASE WHEN COALESCE(json_extract(data, '$.time.completed'), 0) <= 0
+                     AND COALESCE(NULLIF(json_extract(data, '$.time.created'), 0), time_created) > ?
+                    THEN 1 ELSE 0 END) AS open_recent
+    FROM session_message
+    WHERE type = 'assistant'
+    GROUP BY session_id, json_extract(data, '$.model.providerID')
+"""
+
+_V1_STATUS_TURN_SQL = """
+    SELECT session_id,
+           json_extract(data, '$.providerID') AS provider,
+           COUNT(*) AS turns,
+           MIN(COALESCE(NULLIF(json_extract(data, '$.time.created'), 0), time_created)) AS first_ms,
+           MAX(COALESCE(NULLIF(json_extract(data, '$.time.created'), 0), time_created)) AS last_ms,
+           SUM(CASE WHEN COALESCE(json_extract(data, '$.time.completed'), 0) <= 0
+                     AND COALESCE(NULLIF(json_extract(data, '$.time.created'), 0), time_created) > ?
+                    THEN 1 ELSE 0 END) AS open_recent
+    FROM message
+    WHERE json_extract(data, '$.role') = 'assistant'
+    GROUP BY session_id, json_extract(data, '$.providerID')
+"""
+
+_V2_STATUS_SWARM_SQL = """
+    SELECT session_id, json_extract(data, '$.text') AS text
+    FROM session_message
+    WHERE type = 'user'
+      AND json_extract(data, '$.text') LIKE '%SWARM WORKER MODE%'
+"""
+
+_V1_STATUS_SWARM_SQL = """
+    SELECT session_id,
+           json_extract(data, '$.text') AS text,
+           json_extract(data, '$.content') AS content
+    FROM message
+    WHERE json_extract(data, '$.role') = 'user'
+      AND COALESCE(json_extract(data, '$.text'), json_extract(data, '$.content'))
+          LIKE '%SWARM WORKER MODE%'
+"""
+
+
+def _probe_status(db_path, now_ms):
+    """Count everything the status card needs with one lightweight SQL pass.
+
+    Returns ``None`` when SQLite cannot answer so the caller can fall back.
+    No turns, tool parts or session metadata are kept in memory afterwards.
+    """
+    conn = None
+    try:
+        conn = _connect_ro(db_path)
+        tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        v1_session_ids = set()
+        v2_session_ids = set()
+        session_provider = {}
+        swarm_sessions = set()
+        v2_meta = {}
+
+        if "session" in tables:
+            for row in conn.execute("SELECT id, title, model FROM session"):
+                sid = row["id"]
+                if sid is None:
+                    continue
+                v1_session_ids.add(sid)
+                provider = _parse_model(row["model"])[1]
+                if provider:
+                    session_provider[sid] = provider
+                else:
+                    session_provider.pop(sid, None)
+                if _is_swarm_title(row["title"]):
+                    swarm_sessions.add(sid)
+
+        if "session_v2" in tables:
+            try:
+                cursor = conn.execute(
+                    "SELECT id, title, model, time_updated, time_busy, idle_outcome"
+                    " FROM session_v2"
+                )
+            except sqlite3.Error:
+                cursor = conn.execute("SELECT id, title, model FROM session_v2")
+            for row in cursor:
+                sid = row["id"]
+                if sid is None:
+                    continue
+                v2_session_ids.add(sid)
+                keys = row.keys()
+                provider = _parse_model(row["model"])[1]
+                if provider:
+                    session_provider[sid] = provider
+                else:
+                    session_provider.pop(sid, None)
+                if _is_swarm_title(row["title"]):
+                    swarm_sessions.add(sid)
+                v2_meta[sid] = (
+                    row["idle_outcome"] if "idle_outcome" in keys else None,
+                    _to_int(row["time_busy"], 0) if "time_busy" in keys else 0,
+                    _to_int(row["time_updated"], 0) if "time_updated" in keys else 0,
+                )
+
+        stream_cutoff = now_ms - _ACTIVE_STREAM_WINDOW_MS
+        stream_cutoff = now_ms - _ACTIVE_STREAM_WINDOW_MS
+        providers = set(str(value) for value in session_provider.values())
+        go_sessions = {
+            sid for sid, provider in session_provider.items() if provider == "opencode-go"
+        }
+        v2_turn_sessions = set()
+        v1_turn_sessions = set()
+        v2_turn_count = 0
+        v1_turn_count = 0
+        open_streams = set()
+        last_ms = 0
+
+        if "session_message" in tables:
+            for row in conn.execute(_V2_STATUS_TURN_SQL, (stream_cutoff,)):
+                sid = row["session_id"]
+                if sid is None:
+                    continue
+                v2_turn_sessions.add(sid)
+                v2_turn_count += row["turns"] or 0
+                provider = row["provider"]
+                if provider:
+                    provider = str(provider)
+                    providers.add(provider)
+                    if provider == "opencode-go":
+                        go_sessions.add(sid)
+                if row["open_recent"]:
+                    open_streams.add(sid)
+                last_ms = max(last_ms, _to_int(row["last_ms"], 0))
+                v2_session_ids.add(sid)
+                if sid not in v2_meta:
+                    # Synthesized session metadata (mirrors _merge_turn).
+                    v2_meta[sid] = (None, 0, _to_int(row["first_ms"], 0))
+            try:
+                for row in conn.execute(_V2_STATUS_SWARM_SQL):
+                    if _is_swarm_text(row["text"]):
+                        swarm_sessions.add(row["session_id"])
+            except sqlite3.Error:
+                pass
+
+        if "message" in tables:
+            for row in conn.execute(_V1_STATUS_TURN_SQL, (stream_cutoff,)):
+                sid = row["session_id"]
+                if sid is None or sid in v2_session_ids:
+                    continue
+                v1_turn_sessions.add(sid)
+                v1_turn_count += row["turns"] or 0
+                provider = row["provider"]
+                if provider:
+                    provider = str(provider)
+                    providers.add(provider)
+                    if provider == "opencode-go":
+                        go_sessions.add(sid)
+                if row["open_recent"]:
+                    open_streams.add(sid)
+                last_ms = max(last_ms, _to_int(row["last_ms"], 0))
+            try:
+                for row in conn.execute(_V1_STATUS_SWARM_SQL):
+                    text = row["text"] if row["text"] is not None else row["content"]
+                    if _is_swarm_text(text):
+                        swarm_sessions.add(row["session_id"])
+            except sqlite3.Error:
+                pass
+
+        v1_session_ids |= v1_turn_sessions
+        active_window_start = now_ms - _ACTIVE_WINDOW_MS
+        active = 0
+        for sid in v2_turn_sessions | v1_turn_sessions:
+            if sid in open_streams:
+                active += 1
+                continue
+            meta = v2_meta.get(sid)
+            if meta is not None and meta[0] is None:
+                last_seen = meta[1] if meta[1] > meta[2] else meta[2]
+                if last_seen and last_seen > active_window_start:
+                    active += 1
+
+        total_sessions = len(v1_session_ids | v2_session_ids)
+        total_turns = v2_turn_count + v1_turn_count
+        return {
+            "has_data": bool(total_turns) or bool(total_sessions),
+            "total_sessions": total_sessions,
+            "v2_sessions": len(v2_session_ids),
+            "v1_sessions": len(v1_session_ids - v2_session_ids),
+            "go_sessions": len(go_sessions),
+            "swarm_sessions": len(swarm_sessions),
+            "total_turns": total_turns,
+            "active_workers": active,
+            "last_activity_iso": _ms_to_iso(last_ms),
+            "providers": sorted(providers),
+        }
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def get_opencode_status(enabled=True, db_path=None, models_path=None):
+    """Lightweight detection/status payload.  Never opens SQLite when disabled.
+
+    A freshly loaded in-memory snapshot is used when available; otherwise the
+    counts come from one small read-only SQL probe (cached by database
+    signature) so ``/api/status`` never triggers a full +16 MB load.
+    """
+    db_path = db_path or get_opencode_db_path()
+    models_path = models_path or get_opencode_models_cache_path()
+    db_exists = os.path.exists(db_path)
+    models_exists = os.path.exists(models_path)
+    result = _empty_status_payload(enabled, db_exists, models_exists)
     if not enabled:
         return result
 
     db_key = str(Path(db_path).resolve())
     signature = _db_signature(db_path)
+    _note_signature(db_key, signature)
     with _LOCK:
         cached = _STATUS_CACHE.get((db_key, signature))
         if cached is not None:
             return cached
-        state = _ensure_cache(db_path)
-        turns = _all_turns(state)
-        unique_sessions = set(state["sessions"].keys())
-        for turn in turns:
-            unique_sessions.add(turn["session_id"])
 
-        providers = set()
-        go_sessions = set()
-        for meta in state["sessions"].values():
-            if meta.get("provider"):
-                providers.add(meta["provider"])
-            if meta.get("provider") == "opencode-go":
-                go_sessions.add(meta["id"])
-        for turn in turns:
-            if turn.get("provider"):
-                providers.add(turn["provider"])
-            if turn.get("provider") == "opencode-go":
-                go_sessions.add(turn["session_id"])
+        state = _CACHE.get(db_key)
+        if state is not None and state.get("full_loaded") and state.get("signature") == signature:
+            result.update(_status_from_state(state))
+            _cache_store(_STATUS_CACHE, (db_key, signature), result)
+            return result
 
-        now_ms = int(time.time() * 1000)
-        active = _active_session_ids(state, turns, now_ms)
-        last_ms = max([_to_int(t.get("created_ms"), 0) for t in turns] + [0])
-
-        result.update({
-            "has_data": bool(turns) or bool(unique_sessions),
-            "total_sessions": len(unique_sessions),
-            "v2_sessions": len(state["v2_sessions"]),
-            "v1_sessions": len(state["v1_sessions"] - state["v2_sessions"]),
-            "go_sessions": len(go_sessions),
-            "swarm_sessions": len(state["swarm_sessions"]),
-            "total_turns": len(turns),
-            "active_workers": len(active),
-            "last_activity_iso": _ms_to_iso(last_ms),
-            "providers": sorted(providers),
-        })
-        _STATUS_CACHE[(db_key, state.get("signature") or signature)] = result
+        probed = _probe_status(db_path, int(time.time() * 1000)) if db_exists else {}
+        if probed is None:
+            # SQLite could not answer: keep the last good snapshot if we have one.
+            if state is not None and state.get("full_loaded"):
+                result.update(_status_from_state(state))
+                _cache_store(_STATUS_CACHE, (db_key, signature), result)
+                return result
+            probed = {}
+        elif not db_exists:
+            probed = {}
+        result.update(probed)
+        _cache_store(_STATUS_CACHE, (db_key, signature), result)
     return result
 
 
@@ -1144,15 +1650,15 @@ def _tool_stats(turns, state):
     duration_samples = 0
     for turn in turns:
         for tool in turn.get("tools") or []:
-            name = tool.get("tool") or "unknown"
+            name = tool[_TOOL_NAME] or "unknown"
             bucket = by_tool.setdefault(name, {"tool": name, "calls": 0, "errors": 0,
                                                  "_dur": 0, "_n": 0})
             bucket["calls"] += 1
             total_calls += 1
-            if tool.get("error"):
+            if tool[_TOOL_ERROR]:
                 bucket["errors"] += 1
                 error_calls += 1
-            duration = tool.get("duration_ms")
+            duration = tool[_TOOL_DURATION]
             if isinstance(duration, (int, float)) and duration >= 0:
                 bucket["_dur"] += float(duration)
                 bucket["_n"] += 1
@@ -1588,8 +2094,16 @@ def get_opencode_heatmap(scope="all", model_filter="all", db_path=None, models_p
     now_dt = datetime.now(timezone.utc)
     today = now_dt.date()
     start_date = today - timedelta(days=364)
+    start_str = start_date.strftime("%Y-%m-%d")
+    today_str = today.strftime("%Y-%m-%d")
+    db_key = str(Path(db_path).resolve())
+    signature = _db_signature(db_path)
+    cache_key = (db_key, signature, today_str, scope, model_filter)
 
     with _LOCK:
+        cached = _HEATMAP_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         state = _ensure_cache(db_path)
         turns = _filter_turns(state, "all", scope, model_filter, now_dt)
 
@@ -1598,13 +2112,7 @@ def get_opencode_heatmap(scope="all", model_filter="all", db_path=None, models_p
         counts = {}
         for turn in turns:
             day = turn["day"]
-            if not day:
-                continue
-            try:
-                turn_date = datetime.strptime(day, "%Y-%m-%d").date()
-            except ValueError:
-                continue
-            if turn_date < start_date or turn_date > today:
+            if not day or len(day) != 10 or day < start_str or day > today_str:
                 continue
             bucket = day_totals.setdefault(day, {
                 "total_tokens": 0, "gross_tokens": 0, "input_tokens": 0,
@@ -1663,6 +2171,7 @@ def get_opencode_heatmap(scope="all", model_filter="all", db_path=None, models_p
                     "cache_hit_rate": 0.0,
                     "decode_tok_s": 0.0,
                 })
+        _cache_store(_HEATMAP_CACHE, cache_key, result)
     return result
 
 
@@ -1672,8 +2181,14 @@ def get_opencode_hourly(time_range="month", scope="all", model_filter="all",
     scope = scope if scope in _SCOPES else "all"
     db_path = db_path or get_opencode_db_path()
     now_dt = datetime.now(timezone.utc)
+    db_key = str(Path(db_path).resolve())
+    signature = _db_signature(db_path)
+    cache_key = (db_key, signature, now_dt.strftime("%Y-%m-%d"), time_range, scope, model_filter)
 
     with _LOCK:
+        cached = _HOURLY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
         state = _ensure_cache(db_path)
         turns = _filter_turns(state, time_range, scope, model_filter, now_dt)
         buckets = {
@@ -1701,6 +2216,7 @@ def get_opencode_hourly(time_range="month", scope="all", model_filter="all",
                 "turns": bucket["turns"],
                 "primary_model": primary,
             })
+        _cache_store(_HOURLY_CACHE, cache_key, result)
     return result
 
 
@@ -1711,8 +2227,18 @@ def get_opencode_sessions(limit=50, scope="all", include_subagents=True,
     models_path = models_path or get_opencode_models_cache_path()
     models = _load_models(models_path)
     now_ms = int(time.time() * 1000)
+    db_key = str(Path(db_path).resolve())
+    signature = _db_signature(db_path)
+    try:
+        models_mtime = os.stat(models_path).st_mtime_ns
+    except OSError:
+        models_mtime = 0
+    cache_key = (db_key, signature, models_mtime, scope, bool(include_subagents), int(now_ms // 15000))
 
     with _LOCK:
+        cached = _SESSIONS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached[:max(0, int(limit))]
         state = _ensure_cache(db_path)
         turns = _all_turns(state)
         if scope != "all":
@@ -1854,6 +2380,7 @@ def get_opencode_sessions(limit=50, scope="all", include_subagents=True,
         sessions.sort(key=lambda item: item["_last_ms"], reverse=True)
         for session in sessions:
             session.pop("_last_ms", None)
+        _cache_store(_SESSIONS_CACHE, cache_key, sessions)
     return sessions[:max(0, int(limit))]
 
 
@@ -1903,14 +2430,7 @@ def get_opencode_session_turns(session_id, limit=150, db_path=None, models_path=
                 "error_message": turn["error_message"],
                 "is_compaction": turn.get("is_compaction", False),
                 "tools": [
-                    {
-                        "name": tool.get("tool"),
-                        "tool": tool.get("tool"),
-                        "status": tool.get("status"),
-                        "duration_ms": tool.get("duration_ms"),
-                        "call_id": tool.get("call_id"),
-                        "error": tool.get("error", False),
-                    }
+                    _tool_view(tool, with_name=True)
                     for tool in (turn.get("tools") or [])
                 ],
             })
@@ -1936,12 +2456,7 @@ def get_opencode_export_events(time_range="month", scope="all", model_filter="al
             event["agent"] = turn.get("agent") or ""
             event["status"] = "error" if event["error_name"] else "ok"
             event["tools"] = [
-                {
-                    "tool": tool.get("tool"),
-                    "status": tool.get("status"),
-                    "duration_ms": tool.get("duration_ms"),
-                    "error": tool.get("error", False),
-                }
+                _tool_view(tool)
                 for tool in (turn.get("tools") or [])
             ]
             result.append(event)

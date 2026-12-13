@@ -21,6 +21,74 @@ TMP_DIR = os.path.join(os.environ.get("USERPROFILE", ""), ".gemini", "tmp")
 STATE_FILE = os.path.join(SWITCHER_DIR, "watcher_state.json")
 CONVERSATION_SUMMARIES_DB = os.path.join(os.environ.get("USERPROFILE", ""), ".gemini", "antigravity", "conversation_summaries.db")
 
+# ---------------------------------------------------------------------------
+# Thread-safe, bounded in-memory cache infrastructure
+#
+# Every cache is bounded (never grows without limit) and generation-aware:
+# when the background watcher persists new token events the _DB_GENERATION
+# counter changes, which instantly invalidates query-result caches without any
+# polling or explicit flush from callers.
+# ---------------------------------------------------------------------------
+_DB_GENERATION = 0
+_DB_GENERATION_LOCK = threading.Lock()
+
+_QUERY_CACHE = {}
+_QUERY_CACHE_LOCK = threading.Lock()
+_QUERY_CACHE_MAX_ENTRIES = 16
+_QUERY_CACHE_TTL_SEC = 30.0
+
+_MISSING = object()
+
+
+def get_db_generation():
+    """Returns the current token_events write generation (thread-safe)."""
+    with _DB_GENERATION_LOCK:
+        return _DB_GENERATION
+
+
+def _bump_db_generation():
+    """Marks cached query results stale after new events are persisted."""
+    global _DB_GENERATION
+    with _DB_GENERATION_LOCK:
+        _DB_GENERATION += 1
+        return _DB_GENERATION
+
+
+def _cache_get(key):
+    now = time.monotonic()
+    with _QUERY_CACHE_LOCK:
+        hit = _QUERY_CACHE.get(key, _MISSING)
+        if hit is _MISSING:
+            return _MISSING
+        expires_at, value = hit
+        if expires_at <= now:
+            _QUERY_CACHE.pop(key, None)
+            return _MISSING
+        return value
+
+
+def _cache_set(key, value):
+    now = time.monotonic()
+    with _QUERY_CACHE_LOCK:
+        if key not in _QUERY_CACHE and len(_QUERY_CACHE) >= _QUERY_CACHE_MAX_ENTRIES:
+            for stale_key, (expires_at, _v) in list(_QUERY_CACHE.items()):
+                if expires_at <= now:
+                    _QUERY_CACHE.pop(stale_key, None)
+            while len(_QUERY_CACHE) >= _QUERY_CACHE_MAX_ENTRIES:
+                _QUERY_CACHE.pop(next(iter(_QUERY_CACHE)), None)
+        _QUERY_CACHE[key] = (now + _QUERY_CACHE_TTL_SEC, value)
+
+
+def _cached_query(cache_key, builder):
+    """Returns a cached value or calls builder() once and caches the result."""
+    hit = _cache_get(cache_key)
+    if hit is not _MISSING:
+        return hit
+    value = builder()
+    _cache_set(cache_key, value)
+    return value
+
+
 def get_active_account():
     if os.path.exists(ACTIVE_FILE):
         try:
@@ -37,8 +105,14 @@ def get_db_connection():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
+    # Keep the per-connection page cache small (1 MB) so dozens of short-lived
+    # reader connections never balloon the process working set.
+    conn.execute("PRAGMA cache_size=-1024;")
+    # Sort/group/GROUP-BY temp b-trees stay in RAM instead of hitting the disk.
+    conn.execute("PRAGMA temp_store=MEMORY;")
     conn.row_factory = sqlite3.Row
     return conn
+
 
 def init_db():
     conn = get_db_connection()
@@ -72,18 +146,44 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_year ON token_events(year);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_account ON token_events(account);")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_created_at ON token_events(created_at);")
+        # Composite covering indexes for the session inspector / account filtered
+        # burn-rate queries (index-only ordered scans instead of full table sorts).
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_session_created ON token_events(session_id, created_at DESC);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_account_created ON token_events(account, created_at DESC);")
     conn.close()
 
-def load_watcher_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+# Watcher state is held in memory (loaded once) instead of re-reading and
+# re-parsing the ~150 KB watcher_state.json on every 3 second poll tick.
+_WATCHER_STATE = None
+_WATCHER_STATE_LOCK = threading.Lock()
+
+
+def load_watcher_state(force_reload=False):
+    """
+    Returns the live watcher-state dict (path -> {offset, model} | offset int).
+    Parsed from disk once on first use; callers may mutate it in place.
+    """
+    global _WATCHER_STATE
+    with _WATCHER_STATE_LOCK:
+        if _WATCHER_STATE is None or force_reload:
+            state = {}
+            if os.path.exists(STATE_FILE):
+                try:
+                    with open(STATE_FILE, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        state = loaded
+                except Exception:
+                    state = {}
+            _WATCHER_STATE = state
+        return _WATCHER_STATE
+
 
 def save_watcher_state(state):
+    global _WATCHER_STATE
+    if isinstance(state, dict):
+        with _WATCHER_STATE_LOCK:
+            _WATCHER_STATE = state
     try:
         os.makedirs(SWITCHER_DIR, exist_ok=True)
         fd, tmp_path = tempfile.mkstemp(dir=SWITCHER_DIR, prefix=".watcher_")
@@ -101,19 +201,48 @@ def save_watcher_state(state):
     except Exception:
         pass
 
+
+def iter_transcript_files_with_size(base_dir=None):
+    """Single-stat fast scandir replacement returning (norm_path, size) pairs."""
+    base = base_dir or BRAIN_DIR
+    files = []
+    try:
+        with os.scandir(base) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir():
+                        continue
+                except OSError:
+                    continue
+                candidate = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                try:
+                    st = os.stat(candidate)
+                    files.append((os.path.normpath(candidate), st.st_size))
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return files
+
+
+def iter_transcript_files(base_dir=None):
+    """
+    Fast scandir replacement for
+    glob.glob(brain/*/.system_generated/logs/transcript.jsonl).
+    """
+    return [p for p, _sz in iter_transcript_files_with_size(base_dir)]
+
+
 def is_ai_generating(threshold_seconds=15.0):
     """
     Returns True if an AI turn or prompt in Antigravity was active within the last threshold_seconds.
     Used by AutoPilot Idle Guard to guarantee active chats/prompts are NEVER interrupted.
     """
     now = time.time()
-    pattern = os.path.join(BRAIN_DIR, "*", ".system_generated", "logs", "transcript.jsonl")
     try:
-        files = glob.glob(pattern)
-        for f in files:
+        for f in iter_transcript_files():
             try:
-                mtime = os.path.getmtime(f)
-                if (now - mtime) < threshold_seconds:
+                if (now - os.path.getmtime(f)) < threshold_seconds:
                     return True
             except Exception:
                 pass
@@ -397,18 +526,62 @@ def parse_legacy_chat_file(file_path, active_account="default"):
             pass
     return events
 
+# Legacy .gemini/tmp chat files are immutable history, so rescan the folder at
+# most once every 5 minutes (and once on boot) instead of every poll tick.
+_LEGACY_SCAN_LOCK = threading.Lock()
+_LEGACY_FILES_CACHE = None
+_LEGACY_LAST_SCAN_TS = 0.0
+_LEGACY_SCAN_INTERVAL_SEC = 300.0
+
+
+def _legacy_chat_files(force=False):
+    """Returns legacy .gemini/tmp/*/chats/*.* files, throttled to one scan / 300s."""
+    global _LEGACY_FILES_CACHE, _LEGACY_LAST_SCAN_TS
+    now = time.monotonic()
+    with _LEGACY_SCAN_LOCK:
+        if (
+            not force
+            and _LEGACY_FILES_CACHE is not None
+            and (now - _LEGACY_LAST_SCAN_TS) < _LEGACY_SCAN_INTERVAL_SEC
+        ):
+            return _LEGACY_FILES_CACHE
+        files = []
+        try:
+            with os.scandir(TMP_DIR) as dir_entries:
+                for d in dir_entries:
+                    try:
+                        if not d.is_dir():
+                            continue
+                    except OSError:
+                        continue
+                    chats_dir = os.path.join(d.path, "chats")
+                    try:
+                        with os.scandir(chats_dir) as chat_entries:
+                            for fe in chat_entries:
+                                try:
+                                    if fe.is_file():
+                                        files.append(os.path.normpath(fe.path))
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+        _LEGACY_FILES_CACHE = files
+        _LEGACY_LAST_SCAN_TS = now
+        return files
+
+
 def backfill_and_sync():
     """Backfills any untracked or existing transcripts into SQLite."""
     state = load_watcher_state()
     active_acc = get_active_account()
 
-    pattern = os.path.join(BRAIN_DIR, "*", ".system_generated", "logs", "transcript.jsonl")
-    transcript_files = glob.glob(pattern)
+    transcript_files = iter_transcript_files_with_size()
 
     all_events = []
     state_changed = False
-    for tf in transcript_files:
-        norm_path = os.path.normpath(tf)
+    for norm_path, file_size in transcript_files:
         entry = state.get(norm_path, 0)
         if isinstance(entry, dict):
             last_offset = int(entry.get("offset", 0))
@@ -417,7 +590,6 @@ def backfill_and_sync():
             last_offset = int(entry or 0)
             last_model = "Gemini 3.8 Flash"
         try:
-            file_size = os.path.getsize(norm_path)
             if file_size > last_offset:
                 evs, new_offset, new_model = parse_transcript_file(
                     norm_path, last_offset, active_acc, initial_model=last_model
@@ -429,17 +601,17 @@ def backfill_and_sync():
         except Exception:
             pass
 
-    # Also backfill legacy session chats in .gemini/tmp
-    if os.path.exists(TMP_DIR):
-        legacy_files = glob.glob(os.path.join(TMP_DIR, "*", "chats", "*.*"))
-        for lf in legacy_files:
-            norm_path = os.path.normpath(lf)
-            if norm_path not in state:
+    # Also backfill legacy session chats in .gemini/tmp (throttled scan)
+    for norm_path in _legacy_chat_files():
+        if norm_path not in state:
+            try:
                 evs = parse_legacy_chat_file(norm_path, active_acc)
                 if evs:
                     all_events.extend(evs)
                 state[norm_path] = os.path.getsize(norm_path)
                 state_changed = True
+            except Exception:
+                pass
 
     if all_events:
         conn = get_db_connection()
@@ -450,81 +622,206 @@ def backfill_and_sync():
                 VALUES (:session_id, :step_index, :created_at, :day, :month, :year, :hour, :account, :model, :input_tokens, :output_tokens, :cache_read_tokens, :total_tokens, :duration_sec)
             """, all_events)
         conn.close()
+        # New events landed: every cached aggregation is now stale.
+        _bump_db_generation()
 
     if state_changed:
         save_watcher_state(state)
     return len(all_events)
 
+
 class BackgroundTokenWatcher(threading.Thread):
-    def __init__(self, interval_sec=2.5, on_new_events=None, on_poll_tick=None):
+    def __init__(self, interval_sec=2.5, on_new_events=None, on_poll_tick=None,
+                 idle_interval_sec=None, is_active_fn=None):
         super().__init__(daemon=True, name="BackgroundTokenWatcher")
         self.interval_sec = interval_sec
         self.on_new_events = on_new_events
         self.on_poll_tick = on_poll_tick
+        self.idle_interval_sec = idle_interval_sec
+        self.is_active_fn = is_active_fn
         self.running = True
+        self._stop_event = threading.Event()
 
-    def run(self):
-        # Initial fast backfill
+    def _current_interval(self):
+        """Adaptive cadence: fast while an AI turn is active, slow while idle."""
+        if self.idle_interval_sec and self.is_active_fn is not None:
+            try:
+                if not self.is_active_fn():
+                    return self.idle_interval_sec
+            except Exception:
+                pass
+        return self.interval_sec
+
+    def _tick(self):
         try:
             added = backfill_and_sync()
             if added and self.on_new_events:
                 self.on_new_events()
-            if self.on_poll_tick:
-                try:
-                    self.on_poll_tick()
-                except Exception:
-                    pass
         except Exception:
             pass
-
-        while self.running:
-            time.sleep(self.interval_sec)
+        if self.on_poll_tick:
             try:
-                added = backfill_and_sync()
-                if added and self.on_new_events:
-                    self.on_new_events()
+                self.on_poll_tick()
             except Exception:
                 pass
-            if self.on_poll_tick:
-                try:
-                    self.on_poll_tick()
-                except Exception:
-                    pass
+
+    def run(self):
+        # Initial fast backfill
+        self._tick()
+
+        while self.running:
+            # Interruptible sleep: stop() wakes the thread instantly.
+            if self._stop_event.wait(self._current_interval()):
+                break
+            if not self.running:
+                break
+            self._tick()
 
     def stop(self):
         self.running = False
+        self._stop_event.set()
 
 # Query helpers for frontend
-def get_token_summary(time_range="month", account=None):
-    """
-    time_range: 'today', '7d', 'month', 'year', 'all'
-    """
-    conn = get_db_connection()
-    now_utc = datetime.now(timezone.utc)
-    today_str = now_utc.strftime("%Y-%m-%d")
-    month_str = now_utc.strftime("%Y-%m")
-    year_str = now_utc.strftime("%Y")
+def _normalize_time_range(time_range):
+    """'day' is a legacy alias for 'today' (it previously silently fell through to a full 'all' scan)."""
+    if time_range == "day":
+        return "today"
+    return time_range
 
+
+def _iso_utc_cutoff(hours=0, days=0):
+    """
+    ISO-8601 UTC cutoff matching the token_events.created_at storage format
+    ('YYYY-MM-DDTHH:MM:SS[.ffffff][Z|+00:00]') so SQLite can satisfy the filter
+    with a pure idx_created_at range scan instead of a datetime() full scan.
+    """
+    return (datetime.now(timezone.utc) - timedelta(hours=hours, days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _build_time_filter(time_range, account):
+    """Returns (where_sql, params) using sargable (index-friendly) predicates only."""
     where_clauses = []
     params = []
 
     if time_range == "today":
         where_clauses.append("day = ?")
-        params.append(today_str)
+        params.append(datetime.now(timezone.utc).strftime("%Y-%m-%d"))
     elif time_range == "7d":
-        where_clauses.append("datetime(created_at) >= datetime('now', '-7 days')")
+        where_clauses.append("created_at >= ?")
+        params.append(_iso_utc_cutoff(days=7))
     elif time_range == "month":
         where_clauses.append("month = ?")
-        params.append(month_str)
+        params.append(datetime.now(timezone.utc).strftime("%Y-%m"))
     elif time_range == "year":
         where_clauses.append("year = ?")
-        params.append(year_str)
+        params.append(datetime.now(timezone.utc).strftime("%Y"))
 
     if account and account != "all":
         where_clauses.append("account = ?")
         params.append(account)
 
     where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+    return where_sql, params
+
+
+def _compute_burn_rate(cur, account=None):
+    """
+    Burn rate + smart generation speed using only two indexed queries:
+      1. last-hour totals filtered by an ISO cutoff on created_at (idx_created_at)
+      2. last 20 non-trivial turns in created_at DESC index order (no sort pass)
+    """
+    burn_clauses = ["created_at >= ?"]
+    burn_params = [_iso_utc_cutoff(hours=1)]
+    if account and account != "all":
+        burn_clauses.append("account = ?")
+        burn_params.append(account)
+
+    burn_sql = "WHERE " + " AND ".join(burn_clauses)
+    burn_query = f"""
+        SELECT 
+            COALESCE(SUM(total_tokens), 0) AS tokens_last_hour,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens_last_hour,
+            COALESCE(SUM(duration_sec), 0) AS gen_sec_last_hour
+        FROM token_events
+        {burn_sql}
+    """
+    cur.execute(burn_query, burn_params)
+    burn_row = cur.fetchone()
+    last_hr = burn_row["tokens_last_hour"]
+    out_last_hr = burn_row["output_tokens_last_hour"]
+    gen_sec_last_hr = burn_row["gen_sec_last_hour"]
+
+    tokens_per_min = round(last_hr / 60.0, 1)
+
+    # Smart tok/s: use actual generation duration from last 20 non-trivial turns
+    # regardless of how long ago they happened — shows real speed, not 0 during idle.
+    smart_params = []
+    smart_acct_clause = ""
+    if account and account != "all":
+        smart_acct_clause = "AND account = ?"
+        smart_params.append(account)
+
+    smart_speed_query = f"""
+        SELECT output_tokens, duration_sec
+        FROM token_events
+        WHERE output_tokens > 10 AND duration_sec > 0 {smart_acct_clause}
+        ORDER BY created_at DESC
+        LIMIT 20
+    """
+    cur.execute(smart_speed_query, smart_params)
+    recent_turns = cur.fetchall()
+
+    if recent_turns:
+        # Weighted average: sum(output) / sum(duration) across recent turns
+        total_out = sum(r["output_tokens"] for r in recent_turns)
+        total_dur = sum(r["duration_sec"] for r in recent_turns)
+        gen_speed_tok_s = round(total_out / total_dur, 1) if total_dur > 0 else 0.0
+    elif gen_sec_last_hr > 0:
+        gen_speed_tok_s = round(out_last_hr / gen_sec_last_hr, 1)
+    else:
+        gen_speed_tok_s = 0.0
+
+    throughput_tok_s = round(last_hr / 3600.0, 1)
+
+    return {
+        "tokens_last_hour": last_hr,
+        "tokens_per_min": tokens_per_min,
+        "tokens_per_sec": gen_speed_tok_s,
+        "gen_speed_tok_s": gen_speed_tok_s,
+        "throughput_tok_s": throughput_tok_s,
+        "output_tokens_last_hour": out_last_hr,
+        "gen_sec_last_hour": round(gen_sec_last_hr, 1)
+    }
+
+
+def get_burn_rate_fast(account=None):
+    """
+    Fast path for the live burn-rate HUD: runs ONLY the 2 indexed burn-rate
+    queries and returns the exact same dict shape as
+    get_token_summary()['burn_rate'] — no GROUP BY wide scans.
+    """
+    conn = get_db_connection()
+    try:
+        cur = conn.cursor()
+        return _compute_burn_rate(cur, account)
+    finally:
+        conn.close()
+
+
+def get_token_summary(time_range="month", account=None):
+    """
+    time_range: 'today' (alias 'day'), '7d', 'month', 'year', 'all'
+    """
+    time_range = _normalize_time_range(time_range)
+    cache_key = ("token_summary", get_db_generation(), time_range, account or "all")
+    return _cached_query(cache_key, lambda: _build_token_summary(time_range, account))
+
+
+def _build_token_summary(time_range, account=None):
+    conn = get_db_connection()
+    now_utc = datetime.now(timezone.utc)
+
+    where_sql, params = _build_time_filter(time_range, account)
 
     # Totals
     tot_query = f"""
@@ -630,61 +927,9 @@ def get_token_summary(time_range="month", account=None):
     cur.execute(events_query, params)
     recent_events = [dict(row) for row in cur.fetchall()]
 
-    # Burn rate & generation speed — smart session-aware calculation
-    # Step 1: Check last hour of activity
-    burn_clauses = ["datetime(created_at) >= datetime('now', '-1 hour')"]
-    burn_params = []
-    if account and account != "all":
-        burn_clauses.append("account = ?")
-        burn_params.append(account)
-
-    burn_sql = "WHERE " + " AND ".join(burn_clauses)
-    burn_query = f"""
-        SELECT 
-            COALESCE(SUM(total_tokens), 0) AS tokens_last_hour,
-            COALESCE(SUM(output_tokens), 0) AS output_tokens_last_hour,
-            COALESCE(SUM(duration_sec), 0) AS gen_sec_last_hour
-        FROM token_events
-        {burn_sql}
-    """
-    cur.execute(burn_query, burn_params)
-    burn_row = cur.fetchone()
-    last_hr = burn_row["tokens_last_hour"]
-    out_last_hr = burn_row["output_tokens_last_hour"]
-    gen_sec_last_hr = burn_row["gen_sec_last_hour"]
-
-    tokens_per_min = round(last_hr / 60.0, 1)
-
-    # Smart tok/s: use actual generation duration from last 20 non-trivial turns
-    # regardless of how long ago they happened — shows real speed, not 0 during idle.
-    smart_params = []
-    smart_acct_clause = ""
-    if account and account != "all":
-        smart_acct_clause = "AND account = ?"
-        smart_params.append(account)
-
-    smart_speed_query = f"""
-        SELECT output_tokens, duration_sec
-        FROM token_events
-        WHERE output_tokens > 10 AND duration_sec > 0 {smart_acct_clause}
-        ORDER BY created_at DESC
-        LIMIT 20
-    """
-    cur.execute(smart_speed_query, smart_params)
-    recent_turns = cur.fetchall()
-
-    if recent_turns:
-        # Weighted average: sum(output) / sum(duration) across recent turns
-        total_out = sum(r["output_tokens"] for r in recent_turns)
-        total_dur = sum(r["duration_sec"] for r in recent_turns)
-        gen_speed_tok_s = round(total_out / total_dur, 1) if total_dur > 0 else 0.0
-    elif gen_sec_last_hr > 0:
-        gen_speed_tok_s = round(out_last_hr / gen_sec_last_hr, 1)
-    else:
-        gen_speed_tok_s = 0.0
-
-    throughput_tok_s = round(last_hr / 3600.0, 1)
-    tokens_per_sec = gen_speed_tok_s
+    # Burn rate & generation speed — smart session-aware calculation (2 indexed queries)
+    burn_rate = _compute_burn_rate(cur, account)
+    last_hr = burn_rate["tokens_last_hour"]
 
     # Feature 3: Cache Hit Rate & Session Context Calculations
     total_in = totals.get("total_in", 0)
@@ -711,15 +956,7 @@ def get_token_summary(time_range="month", account=None):
         "by_account": by_account,
         "by_model": by_model,
         "recent_events": recent_events,
-        "burn_rate": {
-            "tokens_last_hour": last_hr,
-            "tokens_per_min": tokens_per_min,
-            "tokens_per_sec": tokens_per_sec,
-            "gen_speed_tok_s": gen_speed_tok_s,
-            "throughput_tok_s": throughput_tok_s,
-            "output_tokens_last_hour": out_last_hr,
-            "gen_sec_last_hour": round(gen_sec_last_hr, 1)
-        },
+        "burn_rate": burn_rate,
         "cache_hit_rate": cache_hit_rate,
         "avg_context_per_session": avg_context_per_session,
         "avg_context_per_turn": avg_context_per_turn
@@ -736,32 +973,10 @@ def get_token_summary(time_range="month", account=None):
 
 def get_all_events(time_range="month", account=None):
     """Returns all events matching the filter without pagination limits for data export."""
+    time_range = _normalize_time_range(time_range)
     conn = get_db_connection()
-    now_utc = datetime.now(timezone.utc)
-    today_str = now_utc.strftime("%Y-%m-%d")
-    month_str = now_utc.strftime("%Y-%m")
-    year_str = now_utc.strftime("%Y")
 
-    where_clauses = []
-    params = []
-
-    if time_range == "today":
-        where_clauses.append("day = ?")
-        params.append(today_str)
-    elif time_range == "7d":
-        where_clauses.append("datetime(created_at) >= datetime('now', '-7 days')")
-    elif time_range == "month":
-        where_clauses.append("month = ?")
-        params.append(month_str)
-    elif time_range == "year":
-        where_clauses.append("year = ?")
-        params.append(year_str)
-
-    if account and account != "all":
-        where_clauses.append("account = ?")
-        params.append(account)
-
-    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+    where_sql, params = _build_time_filter(time_range, account)
     query = f"""
         SELECT 
             id, session_id, created_at, day, account, model, 
@@ -906,6 +1121,11 @@ def get_daily_heatmap(account="all"):
     Returns a 365-day list of:
     {date: 'YYYY-MM-DD', total_tokens: N, input_tokens: N, output_tokens: N, cache_tokens: N, turns: N, top_model: str}
     """
+    cache_key = ("daily_heatmap", get_db_generation(), account or "all")
+    return _cached_query(cache_key, lambda: _build_daily_heatmap(account))
+
+
+def _build_daily_heatmap(account="all"):
     conn = get_db_connection()
     where_clauses = ["day >= date('now', '-365 days')"]
     params = []
@@ -980,32 +1200,15 @@ def get_hourly_productivity(account="all", range_key="month"):
     Feature 5: 24-Hour Hourly Productivity breakdown.
     Returns [{hour: 0..23, total_tokens: N, turns: N, primary_model: str}].
     """
+    range_key = _normalize_time_range(range_key)
+    cache_key = ("hourly_productivity", get_db_generation(), account or "all", range_key)
+    return _cached_query(cache_key, lambda: _build_hourly_productivity(account, range_key))
+
+
+def _build_hourly_productivity(account="all", range_key="month"):
     conn = get_db_connection()
-    now_utc = datetime.now(timezone.utc)
-    today_str = now_utc.strftime("%Y-%m-%d")
-    month_str = now_utc.strftime("%Y-%m")
-    year_str = now_utc.strftime("%Y")
 
-    where_clauses = []
-    params = []
-
-    if range_key == "today":
-        where_clauses.append("day = ?")
-        params.append(today_str)
-    elif range_key == "7d":
-        where_clauses.append("datetime(created_at) >= datetime('now', '-7 days')")
-    elif range_key == "month":
-        where_clauses.append("month = ?")
-        params.append(month_str)
-    elif range_key == "year":
-        where_clauses.append("year = ?")
-        params.append(year_str)
-
-    if account and account != "all":
-        where_clauses.append("account = ?")
-        params.append(account)
-
-    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+    where_sql, params = _build_time_filter(range_key, account)
 
     query = f"""
         WITH filtered AS (
@@ -1054,12 +1257,49 @@ def get_hourly_productivity(account="all", range_key="month"):
             })
     return result
 
-def get_conversation_metadata():
+_METADATA_CACHE_LOCK = threading.Lock()
+_METADATA_CACHE_SIG = None
+_METADATA_CACHE_VALUE = None
+
+
+def _db_signature(path):
+    """Cheap change signature for a SQLite database (+ its WAL file)."""
+    try:
+        st = os.stat(path)
+        sig = [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+    try:
+        wst = os.stat(path + "-wal")
+        sig.extend([wst.st_mtime_ns, wst.st_size])
+    except OSError:
+        sig.extend([0, 0])
+    return tuple(sig)
+
+
+def get_conversation_metadata(force=False):
     """
     Extracts official conversation titles and subagent relationships
     from Antigravity's conversation_summaries.db.
     Maps session_id -> { 'title': str, 'agent_name': str, 'parent_id': str, 'is_subagent': bool }
+
+    Cached on (mtime_ns, size) of the DB and its -wal file, so the whole table
+    is not re-read once per session row (eliminates the session inspector N+1).
     """
+    global _METADATA_CACHE_SIG, _METADATA_CACHE_VALUE
+    sig = _db_signature(CONVERSATION_SUMMARIES_DB)
+    with _METADATA_CACHE_LOCK:
+        if not force and _METADATA_CACHE_VALUE is not None and _METADATA_CACHE_SIG == sig:
+            return _METADATA_CACHE_VALUE
+
+    metadata = _read_conversation_metadata()
+    with _METADATA_CACHE_LOCK:
+        _METADATA_CACHE_SIG = sig
+        _METADATA_CACHE_VALUE = metadata
+    return metadata
+
+
+def _read_conversation_metadata():
     metadata = {}
     if os.path.exists(CONVERSATION_SUMMARIES_DB):
         try:
@@ -1090,9 +1330,51 @@ def get_conversation_metadata():
             pass
     return metadata
 
+def _transcript_path(session_id):
+    return os.path.join(BRAIN_DIR, session_id, ".system_generated", "logs", "transcript.jsonl")
+
+
+def _file_signature(path):
+    """(mtime_ns, size) change signature, or None when the file is absent."""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+# Bounded transcript-derived caches (compaction counts / steps / fallback titles)
+_TRANSCRIPT_CACHE_LOCK = threading.Lock()
+_COMPACTION_COUNT_CACHE = {}
+_COMPACTION_STEPS_CACHE = {}
+_TITLE_FALLBACK_CACHE = {}
+_TRANSCRIPT_CACHE_MAX_ENTRIES = 256
+
+
+def _bounded_put(cache, key, value, max_entries=None):
+    """Insert into a plain dict cache, pruning oldest entries (caller holds lock)."""
+    limit = max_entries or _TRANSCRIPT_CACHE_MAX_ENTRIES
+    if key not in cache and len(cache) >= limit:
+        for stale in list(cache.keys())[: max(1, limit // 4)]:
+            cache.pop(stale, None)
+    cache[key] = value
+
+
+def _line_may_describe_compaction(line):
+    """
+    Cheap pre-filter: skip json.loads() on lines that cannot be compaction
+    checkpoints. The stored step `type` is 'CHECKPOINT' and `source` is 'SYSTEM'.
+    """
+    if "CHECKPOINT" in line or "SYSTEM" in line:
+        return True
+    lowered = line.lower()
+    return "compaction" in lowered or "truncated" in lowered
+
+
 def resolve_session_title(session_id: str, metadata_cache: dict = None) -> tuple:
     """
     Returns (title, is_subagent, agent_name)
+    Transcript fallback reads are cached by (transcript_path, mtime_ns, size).
     """
     if metadata_cache and session_id in metadata_cache:
         meta = metadata_cache[session_id]
@@ -1100,50 +1382,79 @@ def resolve_session_title(session_id: str, metadata_cache: dict = None) -> tuple
             return meta["title"], meta.get("is_subagent", False), meta.get("agent_name", "")
 
     # Fallback to transcript.jsonl initial user prompt
-    tp = os.path.join(BRAIN_DIR, session_id, ".system_generated", "logs", "transcript.jsonl")
-    if os.path.exists(tp):
-        try:
-            with open(tp, "r", encoding="utf-8", errors="ignore") as f:
-                for idx, line in enumerate(f):
-                    if idx > 25:
-                        break
-                    if not line.strip():
-                        continue
-                    try:
-                        step = json.loads(line)
-                    except Exception:
-                        continue
-                    c = step.get("content", "")
-                    if "<USER_REQUEST>" in c:
-                        match = re.search(r"<USER_REQUEST>\s*(.*?)\s*(?:</USER_REQUEST>|\n)", c, re.DOTALL)
-                        if match:
-                            raw = " ".join(match.group(1).split())
-                            title = raw[:45] + "..." if len(raw) > 45 else raw
-                            return title, False, ""
-                    elif step.get("type") == "USER_INPUT" and c:
-                        raw = " ".join(c.split())
-                        title = raw[:45] + "..." if len(raw) > 45 else raw
-                        return title, False, ""
-        except Exception:
-            pass
+    tp = _transcript_path(session_id)
+    sig = _file_signature(tp)
+    if sig is not None:
+        with _TRANSCRIPT_CACHE_LOCK:
+            hit = _TITLE_FALLBACK_CACHE.get(tp)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
 
-    # Fallback when conversation summary or transcript is unavailable
+        resolved = _read_title_from_transcript(tp)
+        if resolved is None:
+            # Fallback when conversation summary or transcript is unavailable
+            short_id = session_id[:8] if len(session_id) >= 8 else session_id
+            resolved = (f"Session ({short_id})", False, "")
+        with _TRANSCRIPT_CACHE_LOCK:
+            _bounded_put(_TITLE_FALLBACK_CACHE, tp, (sig, resolved))
+        return resolved
+
     short_id = session_id[:8] if len(session_id) >= 8 else session_id
     return f"Session ({short_id})", False, ""
+
+
+def _read_title_from_transcript(tp):
+    """Parses the first user prompt out of a transcript. Returns tuple or None."""
+    try:
+        with open(tp, "r", encoding="utf-8", errors="ignore") as f:
+            for idx, line in enumerate(f):
+                if idx > 25:
+                    break
+                if not line.strip():
+                    continue
+                try:
+                    step = json.loads(line)
+                except Exception:
+                    continue
+                c = step.get("content", "")
+                if "<USER_REQUEST>" in c:
+                    match = re.search(r"<USER_REQUEST>\s*(.*?)\s*(?:</USER_REQUEST>|\n)", c, re.DOTALL)
+                    if match:
+                        raw = " ".join(match.group(1).split())
+                        title = raw[:45] + "..." if len(raw) > 45 else raw
+                        return title, False, ""
+                elif step.get("type") == "USER_INPUT" and c:
+                    raw = " ".join(c.split())
+                    title = raw[:45] + "..." if len(raw) > 45 else raw
+                    return title, False, ""
+    except Exception:
+        pass
+    return None
+
 
 def count_session_compactions(session_id: str) -> int:
     """
     Counts how many times Antigravity has triggered automatic conversation compaction
     for a given session by scanning transcript.jsonl for CHECKPOINT / compaction events.
+    Cached by (transcript_path, mtime_ns, size) to avoid re-reading transcripts.
     """
-    tp = os.path.join(BRAIN_DIR, session_id, ".system_generated", "logs", "transcript.jsonl")
-    if not os.path.exists(tp):
+    tp = _transcript_path(session_id)
+    sig = _file_signature(tp)
+    if sig is None:
         return 0
+
+    with _TRANSCRIPT_CACHE_LOCK:
+        hit = _COMPACTION_COUNT_CACHE.get(tp)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+
     count = 0
     try:
         with open(tp, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 if not line.strip():
+                    continue
+                if not _line_may_describe_compaction(line):
                     continue
                 try:
                     obj = json.loads(line)
@@ -1158,20 +1469,34 @@ def count_session_compactions(session_id: str) -> int:
                     count += 1
     except Exception:
         pass
+
+    with _TRANSCRIPT_CACHE_LOCK:
+        _bounded_put(_COMPACTION_COUNT_CACHE, tp, (sig, count))
     return count
+
 
 def get_session_compaction_steps(session_id: str) -> set:
     """
     Returns the set of step_index numbers where a compaction occurred.
+    Cached by (transcript_path, mtime_ns, size) to avoid re-reading transcripts.
     """
-    tp = os.path.join(BRAIN_DIR, session_id, ".system_generated", "logs", "transcript.jsonl")
-    if not os.path.exists(tp):
+    tp = _transcript_path(session_id)
+    sig = _file_signature(tp)
+    if sig is None:
         return set()
+
+    with _TRANSCRIPT_CACHE_LOCK:
+        hit = _COMPACTION_STEPS_CACHE.get(tp)
+    if hit is not None and hit[0] == sig:
+        return set(hit[1])
+
     steps = set()
     try:
         with open(tp, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
                 if not line.strip():
+                    continue
+                if not _line_may_describe_compaction(line):
                     continue
                 try:
                     obj = json.loads(line)
@@ -1187,6 +1512,9 @@ def get_session_compaction_steps(session_id: str) -> set:
                         steps.add(st_idx)
     except Exception:
         pass
+
+    with _TRANSCRIPT_CACHE_LOCK:
+        _bounded_put(_COMPACTION_STEPS_CACHE, tp, (sig, steps))
     return steps
 
 def get_recent_sessions(limit=25, account=None, include_purged=False, include_subagents=False):
@@ -1195,6 +1523,21 @@ def get_recent_sessions(limit=25, account=None, include_purged=False, include_su
     Filters out purged/deleted sessions and background subagents by default while
     preserving all their token events and historical analytics in the database.
     """
+    cache_key = (
+        "recent_sessions",
+        get_db_generation(),
+        limit,
+        account or "all",
+        bool(include_purged),
+        bool(include_subagents),
+    )
+    return _cached_query(
+        cache_key,
+        lambda: _build_recent_sessions(limit, account, include_purged, include_subagents),
+    )
+
+
+def _build_recent_sessions(limit=25, account=None, include_purged=False, include_subagents=False):
     conn = get_db_connection()
     where_clauses = []
     params = []
@@ -1331,6 +1674,11 @@ def get_context_stats(account="all", limit=50):
     """
     Feature 3: Context & Cache Analytics endpoint helper.
     """
+    cache_key = ("context_stats", get_db_generation(), account or "all", limit)
+    return _cached_query(cache_key, lambda: _build_context_stats(account, limit))
+
+
+def _build_context_stats(account="all", limit=50):
     conn = get_db_connection()
     where_clauses = []
     params = []
@@ -1944,17 +2292,121 @@ def _is_context_mode_installed(home_dir):
     return False
 
 
-def get_context_mode_stats():
+_CONTEXT_MODE_CACHE_LOCK = threading.Lock()
+_CONTEXT_MODE_CACHE_SIG = None
+_CONTEXT_MODE_CACHE_TS = 0.0
+_CONTEXT_MODE_CACHE_VALUE = None
+_CONTEXT_MODE_TTL_SEC = 10.0
+
+_CONTEXT_MODE_MCP_CONFIGS = (
+    os.path.join(".gemini", "antigravity", "mcp_config.json"),
+    os.path.join(".gemini", "antigravity-cli", "mcp_config.json"),
+    os.path.join(".gemini", "antigravity-ide", "mcp_config.json"),
+    os.path.join(".gemini", "settings.json"),
+    os.path.join(".gemini", "config", "plugins", "context-mode", "mcp_config.json"),
+    os.path.join(".agents", "plugins", "context-mode", "mcp_config.json"),
+)
+
+
+def _scan_context_mode_files(home_dir):
+    """Returns (v1_json_files, v2_db_paths) using fast scandir listing (no globbing)."""
+    v1_sessions_dir = os.path.join(home_dir, ".gemini", "context-mode", "sessions")
+    v2_projects_dir = os.path.join(home_dir, ".context-mode", "projects")
+
+    v1_files = []
+    try:
+        with os.scandir(v1_sessions_dir) as entries:
+            for e in entries:
+                try:
+                    name = e.name
+                    if not (name.startswith("stats-pid-") and name.endswith(".json")):
+                        continue
+                    if e.is_file():
+                        v1_files.append(e.path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    v2_dbs = []
+    try:
+        with os.scandir(v2_projects_dir) as entries:
+            for e in entries:
+                try:
+                    if not e.is_dir():
+                        continue
+                    db_path = os.path.join(e.path, "context.db")
+                    if os.path.isfile(db_path):
+                        v2_dbs.append(db_path)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+
+    return v1_files, v2_dbs
+
+
+def _context_mode_signature(home_dir):
+    """Change signature over every file the aggregation reads (cheap scandir + stat)."""
+    v1_files, v2_dbs = _scan_context_mode_files(home_dir)
+
+    v1_parts = []
+    for fpath in v1_files:
+        sig = _file_signature(fpath)
+        if sig is not None:
+            v1_parts.append((os.path.basename(fpath), sig))
+
+    v2_parts = []
+    for db_path in v2_dbs:
+        sig = _db_signature(db_path)
+        if sig is not None:
+            v2_parts.append((os.path.basename(os.path.dirname(db_path)), sig))
+
+    cfg_parts = []
+    for rel in _CONTEXT_MODE_MCP_CONFIGS:
+        cfg_parts.append(_file_signature(os.path.join(home_dir, rel)))
+
+    return (tuple(sorted(v1_parts)), tuple(sorted(v2_parts)), tuple(cfg_parts))
+
+
+def get_context_mode_stats(force=False):
     """
     Aggregates statistics from context-mode MCP sessions, merging:
       - Legacy v1 JSON session files (~/.gemini/context-mode/sessions/stats-pid-*.json)
       - Current v2 SQLite project databases (~/.context-mode/projects/*/context.db)
     Returns token savings, bytes sandboxed vs returned, cost avoidance,
     tool execution breakdown, and all-time daily activity since installation.
+
+    Cached for 10 seconds and additionally keyed by a file signature, so
+    repeated dashboard polls cost < 1 ms while data still refreshes live.
     """
+    global _CONTEXT_MODE_CACHE_SIG, _CONTEXT_MODE_CACHE_TS, _CONTEXT_MODE_CACHE_VALUE
+
+    now = time.monotonic()
+    with _CONTEXT_MODE_CACHE_LOCK:
+        cached = _CONTEXT_MODE_CACHE_VALUE
+        if not force and cached is not None and (now - _CONTEXT_MODE_CACHE_TS) < _CONTEXT_MODE_TTL_SEC:
+            return cached
+
     home_dir = os.environ.get("USERPROFILE") or os.path.expanduser("~")
-    v1_sessions_dir = os.path.join(home_dir, ".gemini", "context-mode", "sessions")
-    v2_projects_dir = os.path.join(home_dir, ".context-mode", "projects")
+    sig = _context_mode_signature(home_dir)
+
+    with _CONTEXT_MODE_CACHE_LOCK:
+        if not force and _CONTEXT_MODE_CACHE_VALUE is not None and sig == _CONTEXT_MODE_CACHE_SIG:
+            _CONTEXT_MODE_CACHE_TS = now
+            return _CONTEXT_MODE_CACHE_VALUE
+
+    stats = _build_context_mode_stats(home_dir)
+
+    with _CONTEXT_MODE_CACHE_LOCK:
+        _CONTEXT_MODE_CACHE_SIG = sig
+        _CONTEXT_MODE_CACHE_TS = time.monotonic()
+        _CONTEXT_MODE_CACHE_VALUE = stats
+    return stats
+
+
+def _build_context_mode_stats(home_dir):
+    v1_files, v2_dbs = _scan_context_mode_files(home_dir)
 
     stats = {
         "installed": False,
@@ -1982,8 +2434,7 @@ def get_context_mode_stats():
     v2_daily_rows = []
 
     # 1. Legacy v1 JSON session files
-    if os.path.isdir(v1_sessions_dir):
-        v1_files = glob.glob(os.path.join(v1_sessions_dir, "stats-pid-*.json"))
+    if v1_files:
         stats["session_count"] += len(v1_files)
 
         for fpath in v1_files:
@@ -2019,8 +2470,7 @@ def get_context_mode_stats():
                 continue
 
     # 2. Current v2 SQLite project databases
-    if os.path.isdir(v2_projects_dir):
-        v2_dbs = glob.glob(os.path.join(v2_projects_dir, "*", "context.db"))
+    if v2_dbs:
         for db_path in v2_dbs:
             conn = None
             try:
@@ -2192,6 +2642,18 @@ def get_context_mode_stats():
 
 _AGY_FAST_CACHE_LOCK = threading.Lock()
 _AGY_FAST_FILE_CACHE = {}
+_AGY_FAST_FILE_CACHE_PATH = os.path.join(SWITCHER_DIR, "agy_fast_file_cache.json")
+_AGY_FAST_FILE_CACHE_LOADED = False
+_AGY_FAST_FILE_CACHE_DIRTY = False
+_AGY_FAST_FILE_CACHE_MAX_ENTRIES = 2000
+
+_AGY_FAST_PARSE_HINTS = (
+    "PLANNER_RESPONSE",
+    "GENERIC",
+    "SYSTEM_MESSAGE",
+    "USER_INPUT",
+    "[agy-fast startup snapshot]",
+)
 
 _AGY_FAST_TOOLS = ("batch_search", "apply_edits", "read_slices", "quick_outline", "run_checks")
 _AGY_FAST_TOOL_RE = re.compile(r"(?:^|[_:./-])(batch_search|apply_edits|read_slices|quick_outline|run_checks)$")
@@ -2534,6 +2996,8 @@ def _parse_single_transcript_for_agy_fast(fpath):
                     continue
                 if "[agy-fast startup snapshot]" in s or "agy-fast" in s or "mcp-server.mjs" in s:
                     has_fast_hint = True
+                elif not any(h in s for h in _AGY_FAST_PARSE_HINTS):
+                    continue
                 try:
                     steps.append(json.loads(s))
                 except Exception:
@@ -2896,6 +3360,75 @@ _AGY_FAST_SUMMARY_TS = 0.0
 _AGY_FAST_SUMMARY_TTL_SEC = 8.0
 
 
+def _agy_fast_cache_key(fpath):
+    norm = os.path.normpath(fpath)
+    return norm.lower() if os.name == "nt" else norm
+
+
+def _load_agy_fast_disk_cache():
+    """Hydrates per-transcript agy-fast summaries from disk once per process."""
+    global _AGY_FAST_FILE_CACHE_LOADED
+    with _AGY_FAST_CACHE_LOCK:
+        if _AGY_FAST_FILE_CACHE_LOADED:
+            return
+        _AGY_FAST_FILE_CACHE_LOADED = True
+    try:
+        if not os.path.isfile(_AGY_FAST_FILE_CACHE_PATH):
+            return
+        with open(_AGY_FAST_FILE_CACHE_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return
+        loaded = {}
+        for k, entry in raw.items():
+            if not (isinstance(entry, list) and len(entry) == 3):
+                continue
+            mtime_ns, fsize, parsed = entry
+            if isinstance(parsed, dict) and isinstance(parsed.get("session_days"), list):
+                parsed = dict(parsed)
+                parsed["session_days"] = set(parsed["session_days"])
+            loaded[k] = ((int(mtime_ns), int(fsize)), parsed)
+        with _AGY_FAST_CACHE_LOCK:
+            for k, v in loaded.items():
+                _AGY_FAST_FILE_CACHE.setdefault(k, v)
+    except Exception:
+        pass
+
+
+def _save_agy_fast_disk_cache(live_keys):
+    """Atomically persists per-transcript agy-fast summaries, pruning deleted files."""
+    try:
+        with _AGY_FAST_CACHE_LOCK:
+            pruned = {
+                k: v for k, v in _AGY_FAST_FILE_CACHE.items()
+                if k in live_keys
+            }
+            if len(pruned) != len(_AGY_FAST_FILE_CACHE):
+                _AGY_FAST_FILE_CACHE.clear()
+                _AGY_FAST_FILE_CACHE.update(pruned)
+            serializable = {}
+            for k, (sig, parsed) in list(_AGY_FAST_FILE_CACHE.items())[:_AGY_FAST_FILE_CACHE_MAX_ENTRIES]:
+                p_out = parsed
+                if isinstance(parsed, dict) and isinstance(parsed.get("session_days"), set):
+                    p_out = dict(parsed)
+                    p_out["session_days"] = sorted(parsed["session_days"])
+                serializable[k] = [sig[0], sig[1], p_out]
+        os.makedirs(os.path.dirname(_AGY_FAST_FILE_CACHE_PATH), exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(_AGY_FAST_FILE_CACHE_PATH), prefix=".agyfast_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(serializable, f, separators=(",", ":"))
+                f.flush()
+            os.replace(tmp_path, _AGY_FAST_FILE_CACHE_PATH)
+        except Exception:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def get_agy_fast_stats(force=False):
     """
     Aggregates agy-fast MCP plugin status, batched operations, turn savings,
@@ -2911,6 +3444,7 @@ def get_agy_fast_stats(force=False):
         ):
             return _AGY_FAST_SUMMARY_CACHE
 
+    _load_agy_fast_disk_cache()
     home_dir = os.environ.get("USERPROFILE") or os.path.expanduser("~")
     plugin_info = _inspect_agy_fast_plugin(home_dir)
     transcript_files = _collect_local_transcript_files(home_dir)
@@ -2956,6 +3490,8 @@ def get_agy_fast_stats(force=False):
     base_active_sec = 0.0
     base_out_tok = 0
 
+    live_keys = set()
+    disk_dirty = False
     for fpath in transcript_files:
         try:
             st = os.stat(fpath)
@@ -2963,14 +3499,17 @@ def get_agy_fast_stats(force=False):
         except Exception:
             continue
 
+        ckey = _agy_fast_cache_key(fpath)
+        live_keys.add(ckey)
         with _AGY_FAST_CACHE_LOCK:
-            cached = _AGY_FAST_FILE_CACHE.get(fpath)
+            cached = _AGY_FAST_FILE_CACHE.get(ckey)
         if cached and cached[0] == sig:
             parsed = cached[1]
         else:
             parsed = _parse_single_transcript_for_agy_fast(fpath)
             with _AGY_FAST_CACHE_LOCK:
-                _AGY_FAST_FILE_CACHE[fpath] = (sig, parsed)
+                _AGY_FAST_FILE_CACHE[ckey] = (sig, parsed)
+            disk_dirty = True
 
         if not parsed:
             continue
@@ -3078,8 +3617,37 @@ def get_agy_fast_stats(force=False):
     with _AGY_FAST_CACHE_LOCK:
         _AGY_FAST_SUMMARY_CACHE = stats
         _AGY_FAST_SUMMARY_TS = time.monotonic()
+        stale_present = any(k not in live_keys for k in _AGY_FAST_FILE_CACHE)
+
+    if disk_dirty or stale_present:
+        _save_agy_fast_disk_cache(live_keys)
 
     return stats
+
+
+def evict_caches():
+    """Releases in-memory analytics and transcript caches when no UI window is open."""
+    global _METADATA_CACHE_SIG, _METADATA_CACHE_VALUE
+    global _CONTEXT_MODE_CACHE_SIG, _CONTEXT_MODE_CACHE_TS, _CONTEXT_MODE_CACHE_VALUE
+    global _AGY_FAST_SUMMARY_CACHE, _AGY_FAST_SUMMARY_TS, _AGY_FAST_FILE_CACHE_LOADED
+    with _QUERY_CACHE_LOCK:
+        _QUERY_CACHE.clear()
+    with _METADATA_CACHE_LOCK:
+        _METADATA_CACHE_SIG = None
+        _METADATA_CACHE_VALUE = None
+    with _TRANSCRIPT_CACHE_LOCK:
+        _COMPACTION_COUNT_CACHE.clear()
+        _COMPACTION_STEPS_CACHE.clear()
+        _TITLE_FALLBACK_CACHE.clear()
+    with _CONTEXT_MODE_CACHE_LOCK:
+        _CONTEXT_MODE_CACHE_SIG = None
+        _CONTEXT_MODE_CACHE_TS = 0.0
+        _CONTEXT_MODE_CACHE_VALUE = None
+    with _AGY_FAST_CACHE_LOCK:
+        _AGY_FAST_FILE_CACHE.clear()
+        _AGY_FAST_FILE_CACHE_LOADED = False
+        _AGY_FAST_SUMMARY_CACHE = None
+        _AGY_FAST_SUMMARY_TS = 0.0
 
 
 

@@ -27,6 +27,19 @@ let currentState = null;
     let _lastOpenCodePaceData = null;
     let _paceResizeTimer = null;
 
+    // ---- Perf guards (no visual/behavioral change) ----
+    // Lazy one-shot hydration of the hidden Analytics optimizer cards.
+    let _analyticsLocalHydrated = false;
+    // Monotonic request generations: newer request wins, stale responses are dropped.
+    let _analyticsSeq = 0;
+    let _sessionsSeq = 0;
+    let _turnsSeq = 0;
+    // Last applied /api/status payload signature (skips redundant localStorage writes + DOM rebuilds).
+    let _lastStatusRaw = null;
+    // Coalescing timers for rapid SSE bursts (250 ms trailing debounce).
+    let _sseStatusTimer = null;
+    let _sseOpenCodeRefreshTimer = null;
+
     // Native Window Dragging on Header
     const header = document.getElementById('header-bar');
     header.addEventListener('mousedown', (e) => {
@@ -155,6 +168,7 @@ let currentState = null;
       });
 
       if (tabId === 'analytics') {
+        _hydrateAnalyticsLocal();
         loadAnalytics();
       } else if (tabId === 'sessions') {
         loadFleetSessions();
@@ -915,29 +929,40 @@ let currentState = null;
     async function fetchStatus(forceRefresh=false) {
       try {
         const res = await fetch('/api/status' + (forceRefresh ? '?refresh=1' : ''));
-        currentState = await res.json();
-        try { localStorage.setItem('ag_last_status', JSON.stringify(currentState)); } catch (e) {}
-        renderAccounts();
-        updateLegacyPatchBanner();
-        updateSafetySettingsUI();
-        syncOpenCodeVisibility(
-          currentState ? currentState.opencode : null,
-          currentState ? currentState.enable_opencode_tracking !== false : true
-        );
-        renderOpenCodeGoAccountCard(
-          currentState ? currentState.opencode_go_usage : null,
-          currentState ? currentState.enable_opencode_tracking !== false : true
-        );
+        const data = await res.json();
+        currentState = data;
 
-        if (currentState.burn_rate !== undefined) {
-          const tpm = currentState.burn_rate || 0;
-          const tps = currentState.tokens_per_sec !== undefined ? currentState.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
-          document.getElementById('top-burn-rate').innerText = `${tps} tok/s (${fmt(tpm)}/m)`;
-        }
+        // Cheap change detection: identical payloads skip the localStorage write and the
+        // full #accounts-grid / logs rebuild. First load and forced refreshes always render.
+        let raw;
+        try { raw = JSON.stringify(currentState); } catch (e) { raw = ''; }
+        const hasChanged = forceRefresh || _lastStatusRaw === null || raw === '' || raw !== _lastStatusRaw;
 
-        if (currentState.logs) {
-          const lb = document.getElementById('system-logs-box');
-          lb.innerHTML = currentState.logs.map(l => `<div>${l}</div>`).join('') || '<div class="text-gray-600">No logs yet.</div>';
+        if (hasChanged) {
+          _lastStatusRaw = raw;
+          try { localStorage.setItem('ag_last_status', JSON.stringify(currentState)); } catch (e) {}
+          renderAccounts();
+          updateLegacyPatchBanner();
+          updateSafetySettingsUI();
+          syncOpenCodeVisibility(
+            currentState ? currentState.opencode : null,
+            currentState ? currentState.enable_opencode_tracking !== false : true
+          );
+          renderOpenCodeGoAccountCard(
+            currentState ? currentState.opencode_go_usage : null,
+            currentState ? currentState.enable_opencode_tracking !== false : true
+          );
+
+          if (currentState.burn_rate !== undefined) {
+            const tpm = currentState.burn_rate || 0;
+            const tps = currentState.tokens_per_sec !== undefined ? currentState.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
+            document.getElementById('top-burn-rate').innerText = `${tps} tok/s (${fmt(tpm)}/m)`;
+          }
+
+          if (currentState.logs) {
+            const lb = document.getElementById('system-logs-box');
+            lb.innerHTML = currentState.logs.map(l => `<div>${l}</div>`).join('') || '<div class="text-gray-600">No logs yet.</div>';
+          }
         }
 
         if (currentTab === 'analytics') {
@@ -1207,13 +1232,16 @@ let currentState = null;
       updateOptimizerGridVisibility();
     }
 
-    async function loadContextModeData() {
+    async function loadContextModeData(seq) {
+      const gen = (typeof seq === 'number') ? seq : _analyticsSeq;
       try {
         const res = await fetch('/api/context-mode/stats');
         const d = await res.json();
+        if (gen !== _analyticsSeq) return; // stale: a newer analytics load started
         try { localStorage.setItem('ag_last_cm', JSON.stringify(d)); } catch (e) {}
         _applyContextModeData(d);
       } catch (e) {
+        if (gen !== _analyticsSeq) return;
         console.error('Failed to load context-mode stats:', e);
         updateOptimizerGridVisibility();
       }
@@ -1310,16 +1338,34 @@ let currentState = null;
       updateOptimizerGridVisibility();
     }
 
-    async function loadAgyFastData() {
+    async function loadAgyFastData(seq) {
+      const gen = (typeof seq === 'number') ? seq : _analyticsSeq;
       try {
         const res = await fetch('/api/agy-fast/stats');
         const d = await res.json();
+        if (gen !== _analyticsSeq) return; // stale: a newer analytics load started
         try { localStorage.setItem('ag_last_af', JSON.stringify(d)); } catch (e) {}
         _applyAgyFastData(d);
       } catch (e) {
+        if (gen !== _analyticsSeq) return;
         console.error('Failed to load agy-fast stats:', e);
         updateOptimizerGridVisibility();
       }
+    }
+
+    // Lazy one-shot paint of the optimizer cards from localStorage the first time the
+    // (hidden by default) Analytics tab is actually opened. Keeps window startup cheap.
+    function _hydrateAnalyticsLocal() {
+      if (_analyticsLocalHydrated) return;
+      _analyticsLocalHydrated = true;
+      try {
+        const cachedCm = localStorage.getItem('ag_last_cm');
+        if (cachedCm) _applyContextModeData(JSON.parse(cachedCm));
+      } catch (e) {}
+      try {
+        const cachedAf = localStorage.getItem('ag_last_af');
+        if (cachedAf) _applyAgyFastData(JSON.parse(cachedAf));
+      } catch (e) {}
     }
 
     function formatShortDay(isoDate) {
@@ -1567,6 +1613,10 @@ let currentState = null;
     }
 
 async function loadAnalytics() {
+      _hydrateAnalyticsLocal();
+      // New generation: any in-flight response from an older load is discarded on arrival.
+      const gen = ++_analyticsSeq;
+
       if (analyticsSource !== 'antigravity' && !opencodeAvailable) analyticsSource = 'antigravity';
       const accSel = document.getElementById('analytics-account-select');
       const acc = accSel ? accSel.value : 'all';
@@ -1578,14 +1628,14 @@ async function loadAnalytics() {
 
       // Fire optimizer cards, heatmap, and hourly in parallel immediately (do not wait on summary)
       if (analyticsSource !== 'opencode') {
-        loadContextModeData();
-        loadAgyFastData();
+        loadContextModeData(gen);
+        loadAgyFastData(gen);
       } else {
         const grid = document.getElementById('opt-dual-grid');
         if (grid) grid.classList.add('opt-hidden');
       }
-      loadHeatmapData(acc);
-      loadHourlyData(acc);
+      loadHeatmapData(acc, false, gen);
+      loadHourlyData(acc, gen);
 
       let summaryUrl = `/api/tokens/summary?range=${currentTimeRange}&account=${encodeURIComponent(acc)}&source=${analyticsSource}`;
       if (analyticsSource !== 'antigravity') {
@@ -1594,8 +1644,10 @@ async function loadAnalytics() {
       try {
         const res = await fetch(summaryUrl);
         const data = await res.json();
+        if (gen !== _analyticsSeq) return; // stale response for an outdated range/account/source
         renderAnalyticsData(data);
       } catch (e) {
+        if (gen !== _analyticsSeq) return;
         console.error('Failed to load token analytics:', e);
       }
     }
@@ -2523,7 +2575,8 @@ async function loadAnalytics() {
     }
 
     // Feature 1: 52-Week GitHub-style Activity Heatmap
-    async function loadHeatmapData(acc, force=false) {
+    async function loadHeatmapData(acc, force=false, seq) {
+      const gen = (typeof seq === 'number') ? seq : _analyticsSeq;
       const targetAcc = acc || 'all';
       const cacheKey = analyticsSource + '|' + targetAcc + '|' + opencodeScope + '|' + opencodeModelFilter;
       const now = Date.now();
@@ -2537,6 +2590,7 @@ async function loadAnalytics() {
         }
         const res = await fetch(url);
         let data = await res.json();
+        if (gen !== _analyticsSeq) return; // stale response: skip caching + SVG rebuild
         if (data && data.heatmap) data = data.heatmap;
         if (data && data.days) data = data.days;
         cachedHeatmapData = Array.isArray(data) ? data : [];
@@ -2544,6 +2598,7 @@ async function loadAnalytics() {
         cachedHeatmapAt = Date.now();
         renderHeatmapGrid(cachedHeatmapData);
       } catch (e) {
+        if (gen !== _analyticsSeq) return;
         console.warn('Heatmap endpoint not ready or empty:', e);
         renderHeatmapGrid([]);
       }
@@ -2765,7 +2820,8 @@ async function loadAnalytics() {
     }
 
     // Feature 5: 24-Hour Productivity Radar / Hourly Chart
-    async function loadHourlyData(acc) {
+    async function loadHourlyData(acc, seq) {
+      const gen = (typeof seq === 'number') ? seq : _analyticsSeq;
       try {
         let url = `/api/tokens/hourly?account=${encodeURIComponent(acc || 'all')}&range=${currentTimeRange}&source=${analyticsSource}`;
         if (analyticsSource !== 'antigravity') {
@@ -2773,10 +2829,12 @@ async function loadAnalytics() {
         }
         const res = await fetch(url);
         let data = await res.json();
+        if (gen !== _analyticsSeq) return; // stale response: skip cache write + chart rebuild
         if (data && data.hourly) data = data.hourly;
         cachedHourlyData = Array.isArray(data) ? data : [];
         renderHourlyChart(cachedHourlyData);
       } catch (e) {
+        if (gen !== _analyticsSeq) return;
         console.warn('Hourly productivity endpoint not ready:', e);
         renderHourlyChart([]);
       }
@@ -3184,6 +3242,7 @@ async function loadAnalytics() {
     // PAGE 3: FEATURE 8 SESSION & FLEET INSPECTOR
     // ==========================================
     async function loadFleetSessions(forceNotice=false) {
+      const gen = ++_sessionsSeq;
       try {
         const inc = hideSubagentsFilter ? '0' : '1';
         let url = `/api/sessions/recent?limit=30&include_subagents=${inc}&source=${sessionsSource}`;
@@ -3192,6 +3251,7 @@ async function loadAnalytics() {
         }
         const res = await fetch(url);
         let sessions = await res.json();
+        if (gen !== _sessionsSeq) return; // stale: a newer fleet load (tab/source switch) started
         if (sessions && sessions.sessions) sessions = sessions.sessions;
         cachedSessionsList = Array.isArray(sessions) ? sessions : [];
 
@@ -3494,6 +3554,7 @@ async function loadAnalytics() {
 
     async function loadSessionTurns(sid) {
       if (!sid) return;
+      const gen = ++_turnsSeq;
       const tbody = document.getElementById('session-turns-tbody');
       const isSameSession = (sid === cachedTurnsSessionId);
       if (!isSameSession) {
@@ -3509,6 +3570,7 @@ async function loadAnalytics() {
         const turnLimit = turnSource === 'opencode' ? 150 : 100;
         const res = await fetch(`/api/sessions/turns?session_id=${encodeURIComponent(sid)}&limit=${turnLimit}&source=${turnSource}`);
         let turns = await res.json();
+        if (gen !== _turnsSeq) return; // stale: another session was selected in the meantime
         if (turns && turns.turns) turns = turns.turns;
         const turnList = Array.isArray(turns) ? turns : [];
 
@@ -3520,6 +3582,7 @@ async function loadAnalytics() {
         renderSessionTurnsTable(turnList);
         if (isSameSession && wrap) wrap.scrollTop = prevScrollTop;
       } catch (e) {
+        if (gen !== _turnsSeq) return;
         tbody.innerHTML = `<tr><td colspan="10" class="py-4 text-center text-rose-400">Failed to load turns: ${e.message}</td></tr>`;
       }
     }
@@ -4333,10 +4396,8 @@ async function loadAnalytics() {
             lb.innerHTML = currentState.logs.map(l => `<div>${l}</div>`).join('') || '<div class="text-gray-600">No logs yet.</div>';
           }
         }
-        const cachedCm = localStorage.getItem('ag_last_cm');
-        if (cachedCm) _applyContextModeData(JSON.parse(cachedCm));
-        const cachedAf = localStorage.getItem('ag_last_af');
-        if (cachedAf) _applyAgyFastData(JSON.parse(cachedAf));
+        // The optimizer cards (ag_last_cm / ag_last_af) live in the hidden Analytics tab and
+        // are hydrated lazily by _hydrateAnalyticsLocal() on the first Analytics visit.
       } catch (e) {}
 
       if (window.location.hash === '#analytics') {
@@ -4362,17 +4423,28 @@ async function loadAnalytics() {
         try {
           const es = new EventSource('/api/events');
           es.onopen = () => setSseState(true);
+          // 250 ms trailing debounce: background transcript/DB writes can emit bursts of
+          // status/opencode events; collapse them into a single fetch + DOM refresh.
           es.addEventListener('status', () => {
-            if (!document.hidden) fetchStatus(false);
+            if (_sseStatusTimer !== null) clearTimeout(_sseStatusTimer);
+            _sseStatusTimer = setTimeout(() => {
+              _sseStatusTimer = null;
+              if (!document.hidden) fetchStatus(false);
+            }, 250);
           });
           es.addEventListener('update', () => {
             fetchUpdateStatus();
           });
           es.addEventListener('opencode', () => {
             if (document.hidden) return;
-            if (currentTab === 'analytics') loadAnalytics();
-            else if (currentTab === 'sessions') loadFleetSessions();
-            else if (currentTab === 'accounts') fetchStatus(false);
+            if (_sseOpenCodeRefreshTimer !== null) clearTimeout(_sseOpenCodeRefreshTimer);
+            _sseOpenCodeRefreshTimer = setTimeout(() => {
+              _sseOpenCodeRefreshTimer = null;
+              if (document.hidden) return;
+              if (currentTab === 'analytics') loadAnalytics();
+              else if (currentTab === 'sessions') loadFleetSessions();
+              else if (currentTab === 'accounts') fetchStatus(false);
+            }, 250);
           });
           es.onerror = () => {
             setSseState(false);
