@@ -416,6 +416,46 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
             res = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, timeout=15)
             self.assertEqual(res.returncode, 0, f"static/app.js failed node --check: {res.stderr}")
 
+    def test_hud_window_follower_geometry_multi_monitor_and_occlusion(self):
+        # Negative multi-monitor bounds (e.g. vertical left monitor)
+        win_rect = (-1080, -349, 0, 1571)
+        x, y = app._compute_hud_position(win_rect, 280, 22)
+        self.assertEqual(x, 0 - 280 - app._DEFAULT_HUD_MARGIN_X)
+        self.assertEqual(y, -349 + app._DEFAULT_HUD_MARGIN_Y)
+
+        # Dragged to bottom-left of the IDE window -> preserves bottom-left anchor across resize
+        anchor, ox, oy = app._compute_hud_anchor_offsets(win_rect, -1040, 1520, 280, 22)
+        self.assertEqual(anchor, "bottom-left")
+        self.assertEqual(ox, 40)
+        self.assertEqual(oy, 29)
+        resized = (100, 50, 1300, 850)
+        rx, ry = app._compute_hud_position(resized, 280, 22, anchor=anchor, offset_x=ox, offset_y=oy)
+        self.assertEqual((rx, ry), (140, 850 - 22 - 29))
+
+        # Occlusion checks: another window on primary monitor must NOT occlude pill on left monitor
+        pill_rect = (-440, -343, -160, -321)
+        self.assertFalse(app._is_rect_occluded(pill_rect, [(0, 0, 2560, 1400)]))
+        self.assertTrue(app._is_rect_occluded(pill_rect, [(-600, -349, 0, 400)]))
+
+    def test_hud_anchor_and_offset_settings_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = str(Path(tmp) / "settings.json")
+            with mock.patch.object(app, "SETTINGS_FILE", settings_file), \
+                 mock.patch.object(app, "_SETTINGS_CACHE", None), \
+                 mock.patch.object(app, "ensure_dirs"):
+                updated = app.update_settings({
+                    "hud_anchor": "bottom-left",
+                    "hud_offset_x": 42,
+                    "hud_offset_y": 18,
+                })
+                self.assertEqual(updated["hud_anchor"], "bottom-left")
+                self.assertEqual(updated["hud_offset_x"], 42)
+                self.assertEqual(updated["hud_offset_y"], 18)
+
+                invalid = app.update_settings({"hud_anchor": "center-middle", "hud_offset_x": False})
+                self.assertEqual(invalid["hud_anchor"], "top-right")
+                self.assertEqual(invalid["hud_offset_x"], -1)
+
 
 if __name__ == "__main__":
     unittest.main()

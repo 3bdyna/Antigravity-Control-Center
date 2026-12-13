@@ -180,11 +180,17 @@ _SHOW_ACK = threading.Event()
 SETTINGS_FILE = os.path.join(SWITCHER_DIR, "settings.json")
 _SETTINGS_LOCK = threading.Lock()
 _ALLOWED_QUOTA_MODES = ("off", "manual_active", "active_auto_5m")
+_ALLOWED_HUD_ANCHORS = ("top-left", "top-right", "bottom-left", "bottom-right")
+_DEFAULT_HUD_MARGIN_X = 160
+_DEFAULT_HUD_MARGIN_Y = 6
 _DEFAULT_SETTINGS = {
     "quota_polling_mode": "manual_active",
     "enable_floating_hud": True,
     "hud_x": -1,
     "hud_y": -1,
+    "hud_anchor": "top-right",
+    "hud_offset_x": -1,
+    "hud_offset_y": -1,
     "enable_opencode_tracking": True,
 }
 _SETTINGS_CACHE = None
@@ -203,7 +209,11 @@ def _coerce_setting(key, value):
         if isinstance(value, str) and value in _ALLOWED_QUOTA_MODES:
             return value
         return _DEFAULT_SETTINGS["quota_polling_mode"]
-    if key in ("hud_x", "hud_y"):
+    if key == "hud_anchor":
+        if isinstance(value, str) and value in _ALLOWED_HUD_ANCHORS:
+            return value
+        return _DEFAULT_SETTINGS["hud_anchor"]
+    if key in ("hud_x", "hud_y", "hud_offset_x", "hud_offset_y"):
         try:
             if isinstance(value, bool):
                 raise ValueError("bool is not a valid coordinate")
@@ -1707,6 +1717,186 @@ def _find_ui_hwnd():
         return 0
 
 
+_PID_BASENAME_CACHE = {}
+_IGNORED_OCCLUDER_CLASSES = frozenset(("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"))
+if os.name == "nt":
+    import ctypes as _hud_ctypes
+    from ctypes import wintypes as _hud_wintypes
+
+    class _HUD_RECT(_hud_ctypes.Structure):
+        _fields_ = [
+            ("left", _hud_wintypes.LONG),
+            ("top", _hud_wintypes.LONG),
+            ("right", _hud_wintypes.LONG),
+            ("bottom", _hud_wintypes.LONG),
+        ]
+
+    _HUD_WNDENUMPROC = _hud_ctypes.WINFUNCTYPE(_hud_wintypes.BOOL, _hud_wintypes.HWND, _hud_wintypes.LPARAM)
+else:
+    _HUD_RECT = None
+    _HUD_WNDENUMPROC = None
+
+
+def _get_process_basename(pid):
+    """Return lowercase executable basename for a Windows PID (bounded in-memory cache)."""
+    if os.name != "nt" or not pid:
+        return ""
+    cached = _PID_BASENAME_CACHE.get(pid)
+    if cached is not None:
+        return cached
+    name = ""
+    try:
+        kernel32 = _hud_ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if handle:
+            try:
+                buf = _hud_ctypes.create_unicode_buffer(512)
+                size = _hud_wintypes.DWORD(512)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, _hud_ctypes.byref(size)):
+                    name = buf.value.rsplit("\\", 1)[-1].lower()
+            finally:
+                kernel32.CloseHandle(handle)
+    except Exception:
+        name = ""
+    if len(_PID_BASENAME_CACHE) >= 128:
+        _PID_BASENAME_CACHE.clear()
+    _PID_BASENAME_CACHE[pid] = name
+    return name
+
+
+def _get_win32_window_rect(user32, dwmapi, hwnd):
+    """Return visible (left, top, right, bottom) bounds using DWM extended frame, falling back to GetWindowRect."""
+    rect = _HUD_RECT()
+    try:
+        if dwmapi is not None and dwmapi.DwmGetWindowAttribute(hwnd, 9, _hud_ctypes.byref(rect), _hud_ctypes.sizeof(rect)) == 0:
+            return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        pass
+    if user32.GetWindowRect(hwnd, _hud_ctypes.byref(rect)):
+        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    return None
+
+
+def _is_rect_occluded(pill_rect, occluders):
+    """Return True if any higher-Z window rectangle overlaps pill_rect."""
+    pl, pt, pr, pb = pill_rect
+    for ol, ot, or_, ob in occluders:
+        if min(or_, pr) > max(ol, pl) and min(ob, pb) > max(ot, pt):
+            return True
+    return False
+
+
+def _compute_hud_position(win_rect, pill_w, pill_h, anchor="top-right", offset_x=-1, offset_y=-1):
+    """Compute (x, y) clamped inside win_rect for the given anchor and edge offsets."""
+    wl, wt, wr, wb = win_rect
+    pw = max(int(pill_w), 1)
+    ph = max(int(pill_h), 1)
+    if offset_x is None or offset_y is None or int(offset_x) < 0 or int(offset_y) < 0:
+        anchor = "top-right"
+        ox = _DEFAULT_HUD_MARGIN_X
+        oy = _DEFAULT_HUD_MARGIN_Y
+    else:
+        if anchor not in _ALLOWED_HUD_ANCHORS:
+            anchor = "top-right"
+        ox = max(0, int(offset_x))
+        oy = max(0, int(offset_y))
+
+    x = (wl + ox) if anchor.endswith("left") else (wr - pw - ox)
+    y = (wt + oy) if anchor.startswith("top") else (wb - ph - oy)
+
+    min_x = wl + 2
+    max_x = max(min_x, wr - pw - 2)
+    min_y = wt + 2
+    max_y = max(min_y, wb - ph - 2)
+    return (max(min_x, min(int(x), max_x)), max(min_y, min(int(y), max_y)))
+
+
+def _compute_hud_anchor_offsets(win_rect, pill_x, pill_y, pill_w, pill_h):
+    """Derive nearest corner anchor and non-negative edge offsets from a dragged pill position."""
+    wl, wt, wr, wb = win_rect
+    cx = pill_x + pill_w / 2.0
+    cy = pill_y + pill_h / 2.0
+    horiz = "left" if cx < (wl + wr) / 2.0 else "right"
+    vert = "top" if cy < (wt + wb) / 2.0 else "bottom"
+    ox = max(2, int(pill_x - wl)) if horiz == "left" else max(2, int(wr - pill_w - pill_x))
+    oy = max(2, int(pill_y - wt)) if vert == "top" else max(2, int(wb - pill_h - pill_y))
+    return (f"{vert}-{horiz}", ox, oy)
+
+
+def _find_antigravity_hud_target(own_hwnd=0):
+    """Locate the active visible Antigravity IDE window and higher-Z occluder rects (read-only Win32)."""
+    if os.name != "nt" or _HUD_WNDENUMPROC is None:
+        return None
+    try:
+        user32 = _hud_ctypes.windll.user32
+        dwmapi = getattr(_hud_ctypes.windll, "dwmapi", None)
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
+        candidates = []
+        occluders = []
+        z_counter = [0]
+
+        def _enum_cb(hwnd, _lparam):
+            try:
+                ihwnd = int(hwnd)
+                if own_hwnd and ihwnd == own_hwnd:
+                    return True
+                if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                    return True
+                if dwmapi is not None:
+                    cloaked = _hud_ctypes.c_int(0)
+                    if dwmapi.DwmGetWindowAttribute(hwnd, 14, _hud_ctypes.byref(cloaked), _hud_ctypes.sizeof(cloaked)) == 0:
+                        if cloaked.value:
+                            return True
+                rect = _get_win32_window_rect(user32, dwmapi, hwnd)
+                if rect is None:
+                    return True
+                w = rect[2] - rect[0]
+                h = rect[3] - rect[1]
+                if w <= 0 or h <= 0:
+                    return True
+
+                ex_style = int(user32.GetWindowLongW(hwnd, -20) or 0)
+                if ex_style & 0x00000080:  # WS_EX_TOOLWINDOW
+                    return True
+
+                z_idx = z_counter[0]
+                z_counter[0] = z_idx + 1
+
+                pid = _hud_wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, _hud_ctypes.byref(pid))
+                if _get_process_basename(pid.value) == "antigravity.exe":
+                    if w >= 240 and h >= 140:
+                        candidates.append((z_idx, ihwnd, rect))
+                    return True
+
+                if (ex_style & 0x00000020) == 0 and w >= 40 and h >= 40:  # ignore WS_EX_TRANSPARENT
+                    cls_buf = _hud_ctypes.create_unicode_buffer(128)
+                    user32.GetClassNameW(hwnd, cls_buf, 128)
+                    if cls_buf.value not in _IGNORED_OCCLUDER_CLASSES:
+                        occluders.append((z_idx, rect))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(_HUD_WNDENUMPROC(_enum_cb), 0)
+        if not candidates:
+            return None
+
+        chosen = candidates[0]
+        for cand in candidates:
+            if cand[1] == fg_hwnd:
+                chosen = cand
+                break
+        target_z, target_hwnd, target_rect = chosen
+        return {
+            "hwnd": target_hwnd,
+            "rect": target_rect,
+            "occluders": [o_rect for o_z, o_rect in occluders if o_z < target_z],
+        }
+    except Exception:
+        return None
+
+
 def _spawn_cmd(extra_args):
     if getattr(sys, "frozen", False):
         return [sys.executable] + list(extra_args)
@@ -1985,17 +2175,21 @@ def _run_daemon_inner():
     """
 
     class FloatingHudPill(QWidget):
-        """Compact frameless always-on-top mini-HUD (pure Qt widgets, zero Chromium)."""
+        """Compact frameless mini-HUD (pure Qt widgets, zero Chromium) that follows Antigravity IDE."""
 
         def __init__(self):
-            super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+            super().__init__(
+                None,
+                Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.WindowDoesNotAcceptFocus,
+            )
             self.setObjectName("hudPill")
             self.setWindowTitle("Antigravity Mini-HUD")
             self.setAttribute(Qt.WA_StyledBackground, True)
+            self.setAttribute(Qt.WA_ShowWithoutActivating, True)
             self.setStyleSheet(HUD_QSS)
             self.setToolTip("Antigravity Control Center")
             self._drag_offset = None
-            self._positioned = False
+            self._target_rect = None
 
             row = QHBoxLayout(self)
             row.setContentsMargins(7, 3, 5, 3)
@@ -2031,6 +2225,10 @@ def _run_daemon_inner():
             row.addWidget(self.hide_btn)
             self.adjustSize()
 
+            self._follow_timer = QTimer(self)
+            self._follow_timer.setInterval(120)
+            self._follow_timer.timeout.connect(self.sync_to_antigravity)
+
         # ---- drag anywhere on the pill background ------------------------
         def mousePressEvent(self, event):
             if event.button() == Qt.LeftButton:
@@ -2050,39 +2248,87 @@ def _run_daemon_inner():
             if self._drag_offset is not None and event.button() == Qt.LeftButton:
                 self._drag_offset = None
                 try:
-                    update_settings({"hud_x": int(self.x()), "hud_y": int(self.y())})
+                    if self._target_rect is not None:
+                        anchor, ox, oy = _compute_hud_anchor_offsets(
+                            self._target_rect,
+                            int(self.x()),
+                            int(self.y()),
+                            max(self.width(), 170),
+                            max(self.height(), 22),
+                        )
+                        nx, ny = _compute_hud_position(
+                            self._target_rect,
+                            max(self.width(), 170),
+                            max(self.height(), 22),
+                            anchor=anchor,
+                            offset_x=ox,
+                            offset_y=oy,
+                        )
+                        if (self.x(), self.y()) != (nx, ny):
+                            self.move(nx, ny)
+                        update_settings({
+                            "hud_anchor": anchor,
+                            "hud_offset_x": ox,
+                            "hud_offset_y": oy,
+                            "hud_x": int(nx),
+                            "hud_y": int(ny),
+                        })
+                    else:
+                        update_settings({"hud_x": int(self.x()), "hud_y": int(self.y())})
                 except Exception:
                     pass
                 event.accept()
                 return
             super().mouseReleaseEvent(event)
 
-        def restore_position(self):
-            """Restore the persisted top-left corner, clamped to the available desktop."""
+        def sync_to_antigravity(self):
+            """Follow the active Antigravity IDE window and hide when minimized, closed, or occluded."""
             try:
-                screen = QApplication.desktop().availableGeometry()
+                enabled = bool(get_setting("enable_floating_hud", True))
             except Exception:
-                screen = None
+                enabled = True
+            if not enabled:
+                self._follow_timer.stop()
+                if self.isVisible():
+                    self.hide()
+                return
+            if not self._follow_timer.isActive():
+                self._follow_timer.start()
+            if self._drag_offset is not None:
+                return
+
+            own_hwnd = 0
             try:
-                x = int(get_setting("hud_x", -1))
-                y = int(get_setting("hud_y", -1))
+                own_hwnd = int(self.winId() or 0)
             except Exception:
-                x, y = -1, -1
-            width = max(self.width(), 170)
-            height = max(self.height(), 22)
-            if screen is not None:
-                if x < 0 or y < 0:
-                    x = screen.right() - width - 18
-                    y = screen.top() + 14
-                x = max(screen.left(), min(int(x), screen.right() - width))
-                y = max(screen.top(), min(int(y), screen.bottom() - height))
-            else:
-                if x < 0:
-                    x = 20
-                if y < 0:
-                    y = 20
-            self.move(int(x), int(y))
-            self._positioned = True
+                own_hwnd = 0
+            target = _find_antigravity_hud_target(own_hwnd=own_hwnd)
+            if target is None:
+                self._target_rect = None
+                if self.isVisible():
+                    self.hide()
+                return
+
+            win_rect = target["rect"]
+            self._target_rect = win_rect
+            pw = max(self.width(), 170)
+            ph = max(self.height(), 22)
+            x, y = _compute_hud_position(
+                win_rect,
+                pw,
+                ph,
+                anchor=get_setting("hud_anchor", "top-right"),
+                offset_x=get_setting("hud_offset_x", -1),
+                offset_y=get_setting("hud_offset_y", -1),
+            )
+            if _is_rect_occluded((x, y, x + pw, y + ph), target.get("occluders") or ()):
+                if self.isVisible():
+                    self.hide()
+                return
+            if (self.x(), self.y()) != (x, y):
+                self.move(x, y)
+            if not self.isVisible():
+                self.show()
 
         @staticmethod
         def _short_handle(email):
@@ -2168,21 +2414,11 @@ def _run_daemon_inner():
             )
 
         def apply_visibility(self):
-            try:
-                enabled = bool(get_setting("enable_floating_hud", True))
-            except Exception:
-                enabled = True
-            if not enabled:
-                if self.isVisible():
-                    self.hide()
-                return
-            if not self._positioned:
-                self.restore_position()
-            if not self.isVisible():
-                self.show()
+            self.sync_to_antigravity()
 
         def hide_via_setting(self):
             """Hide the pill and persist enable_floating_hud = False."""
+            self._follow_timer.stop()
             try:
                 update_settings({"enable_floating_hud": False})
             except Exception:
