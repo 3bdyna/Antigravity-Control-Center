@@ -486,13 +486,16 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
         end = html.index('id="page-analytics"')
         page1 = html[start:end]
         for marker in (
+            'id="safety-mode-compact-pill"',
             'id="accounts-safety-bar"',
             'id="safety-mode-btn-off"',
             'id="safety-mode-btn-manual_active"',
             'id="safety-mode-btn-active_auto_5m"',
-            "updateQuotaPollingMode('off')",
-            "updateQuotaPollingMode('manual_active')",
-            "updateQuotaPollingMode('active_auto_5m')",
+            "selectSafetyModeFromCard('off')",
+            "selectSafetyModeFromCard('manual_active')",
+            "selectSafetyModeFromCard('active_auto_5m')",
+            "toggleSafetyModePicker()",
+            "dismissSafetyModePicker()",
         ):
             self.assertIn(marker, page1, f"Page 1 (#page-accounts) must expose {marker}")
 

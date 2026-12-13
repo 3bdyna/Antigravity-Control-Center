@@ -9,7 +9,7 @@
 > **100% local · Windows DPAPI-encrypted credentials · Zero telemetry · Zero IDE patching · SHA-256 verified built-in auto-updater**
 
 ![Antigravity Control Center — Accounts & Quotas Overview](docs/screenshots/accounts-overview.png)
-*First-page overview featuring the 3-mode Safety selector right at the top, Clean Sign-Out & DPAPI-encrypted profiles, 5-hour & weekly quota bars, real-time token velocity, and the auto-detected OpenCode Go card with its interactive Monthly Usage & Pace chart.*
+*First-page overview with the compact top-bar Safety Mode switcher (expands on first run to pick among the 3 tiers, then stays tucked away until clicked), Clean Sign-Out & DPAPI-encrypted profiles, 5-hour & weekly quota bars, real-time token velocity, and the auto-detected OpenCode Go card with its interactive Monthly Usage & Pace chart.*
 
 ---
 
@@ -24,9 +24,9 @@
 > - **Local-Only Safe Mode** makes zero Google network requests and zero Credential Manager reads.
 > - Optional quota checks (`Manual Active` / `Auto Active`) and multi-account profile switching interact with unofficial workflows and Google account policies. **You are solely responsible** for how you configure and use these features and for complying with Google's Terms of Service. The authors accept no liability for account throttling, restrictions, suspensions, or data loss.
 
-### 3 Safety Modes (Right on the First Page)
+### 3 Safety Modes (First-Run Chooser + Compact Top-Bar Pill)
 
-Switch safety posture in one click from the top of the **Accounts** tab (synced automatically with **Session & Fleet → Privacy & Safety**):
+On your first launch, the **Accounts** tab presents all 3 safety tiers up front; once you pick a mode (or click **Hide**), it collapses into a compact **Safety Mode pill** next to **Live Sync** so everyday usage stays clutter-free — click that pill anytime to switch modes (synced automatically with **Session & Fleet → Privacy & Safety**):
 
 | Mode | Setting Value | Outbound Google Calls | Best For |
 | --- | --- | --- | --- |

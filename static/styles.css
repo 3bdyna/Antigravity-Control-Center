@@ -1563,6 +1563,14 @@ span svg + span,
 }
 
 /* Safety Mode 3-Tier Selector (Page 1: Accounts) */
+.safety-chevron {
+  margin-left: 5px;
+  transition: transform 0.14s ease;
+}
+.safety-chevron.open {
+  -webkit-transform: rotate(180deg);
+  transform: rotate(180deg);
+}
 .safety-mode-btn {
   display: flex;
   flex-direction: column;

@@ -3734,6 +3734,54 @@ async function loadAnalytics() {
     // Legacy patch notice + Privacy & Safety controls
     // ==========================================
     const LEGACY_PATCH_DISMISS_KEY = 'ag_legacy_patch_dismissed';
+    const SAFETY_MODE_CONFIRMED_KEY = 'ag_safety_mode_confirmed_v1';
+    let _safetyPickerOpen = null;
+
+    function _isSafetyModeConfirmed() {
+      try {
+        return localStorage.getItem(SAFETY_MODE_CONFIRMED_KEY) === '1';
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function _markSafetyModeConfirmed() {
+      try { localStorage.setItem(SAFETY_MODE_CONFIRMED_KEY, '1'); } catch (e) {}
+    }
+
+    function syncSafetyModePickerVisibility() {
+      if (_safetyPickerOpen === null) {
+        _safetyPickerOpen = !_isSafetyModeConfirmed();
+      }
+      const bar = document.getElementById('accounts-safety-bar');
+      if (bar) bar.classList.toggle('opt-hidden', !_safetyPickerOpen);
+      const pill = document.getElementById('safety-mode-compact-pill');
+      if (pill) pill.setAttribute('aria-expanded', _safetyPickerOpen ? 'true' : 'false');
+      const chev = document.getElementById('safety-compact-chevron');
+      if (chev) chev.classList.toggle('open', Boolean(_safetyPickerOpen));
+    }
+
+    function toggleSafetyModePicker() {
+      if (_safetyPickerOpen === null) {
+        _safetyPickerOpen = !_isSafetyModeConfirmed();
+      }
+      _safetyPickerOpen = !_safetyPickerOpen;
+      if (!_safetyPickerOpen) _markSafetyModeConfirmed();
+      syncSafetyModePickerVisibility();
+    }
+
+    function dismissSafetyModePicker() {
+      _markSafetyModeConfirmed();
+      _safetyPickerOpen = false;
+      syncSafetyModePickerVisibility();
+    }
+
+    async function selectSafetyModeFromCard(mode) {
+      _markSafetyModeConfirmed();
+      _safetyPickerOpen = false;
+      syncSafetyModePickerVisibility();
+      await updateQuotaPollingMode(mode);
+    }
 
     function _legacyPatchDismissed() {
       try {
@@ -3838,6 +3886,26 @@ async function loadAnalytics() {
         btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
       }
 
+      const compactDot = document.getElementById('safety-compact-dot');
+      const compactLabel = document.getElementById('safety-compact-label');
+      const compactPill = document.getElementById('safety-mode-compact-pill');
+      if (compactDot && compactLabel) {
+        if (off) {
+          compactDot.style.backgroundColor = 'var(--sage-text)';
+          compactLabel.innerText = 'Local-Only Safe';
+          if (compactPill) compactPill.title = 'Local-Only Safe Mode (0 Google API calls) — click to switch Safety Mode';
+        } else if (mode === 'active_auto_5m') {
+          compactDot.style.backgroundColor = 'var(--amber-text)';
+          compactLabel.innerText = 'Auto Active 5m';
+          if (compactPill) compactPill.title = 'Auto Active (5m while open) — click to switch Safety Mode';
+        } else {
+          compactDot.style.backgroundColor = 'var(--accent)';
+          compactLabel.innerText = 'Manual Active';
+          if (compactPill) compactPill.title = 'Manual Active Only (refresh on demand) — click to switch Safety Mode';
+        }
+      }
+      syncSafetyModePickerVisibility();
+
       const refreshBtn = document.getElementById('btn-refresh');
       if (refreshBtn) {
         refreshBtn.disabled = off;
@@ -3863,6 +3931,7 @@ async function loadAnalytics() {
     async function updateQuotaPollingMode(val) {
       const allowed = ['off', 'manual_active', 'active_auto_5m'];
       const mode = allowed.indexOf(val) === -1 ? 'manual_active' : val;
+      _markSafetyModeConfirmed();
       try {
         const res = await fetch('/api/settings', {
           method: 'POST',

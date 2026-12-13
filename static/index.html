@@ -6,7 +6,7 @@
   <link rel="icon" type="image/png" href="/static/app_icon.png">
   <style>html,body{background:#111110;color:#f2f0ea;margin:0;}</style>
   <link rel="stylesheet" href="/static/tailwind.css">
-  <link rel="stylesheet" href="/static/styles.css?v=13">
+  <link rel="stylesheet" href="/static/styles.css?v=14">
 </head>
 <body class="bg-canvas swiss-text-primary min-h-screen flex flex-col antialiased">
 
@@ -124,6 +124,11 @@
           </div>
           <div class="h-6 w-px bg-hairline shrink-0"></div>
           <div class="flex items-center gap-2 shrink-0">
+            <button type="button" id="safety-mode-compact-pill" onclick="toggleSafetyModePicker()" aria-expanded="false" aria-controls="accounts-safety-bar" class="swiss-btn h-7 px-2.5 text-[11px] font-mono shrink-0" title="Safety Mode — click to choose between Local-Only, Manual Active, or Auto 5m">
+              <span id="safety-compact-dot" class="status-dot w-1.5 h-1.5 shrink-0 inline-block" style="background-color: var(--accent); border-radius: 1px;" aria-hidden="true"></span>
+              <span id="safety-compact-label" class="whitespace-nowrap">Manual Active</span>
+              <svg id="safety-compact-chevron" class="w-3 h-3 swiss-text-muted shrink-0 safety-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
             <div id="sse-status-pill" class="h-7 px-3 swiss-well text-[11px] font-mono swiss-text-secondary flex items-center shrink-0" title="Real-time Server-Sent Events connected">
               <span id="sse-dot" class="status-dot w-1.5 h-1.5 shrink-0 mr-2 inline-block" style="background-color: var(--sage-text); border-radius: 1px;" aria-hidden="true"></span>
               <span id="sse-label" class="whitespace-nowrap">Live Sync</span>
@@ -132,19 +137,24 @@
         </div>
       </div>
 
-      <!-- Safety Mode Selector (3 clear tiers on the very first page) -->
-      <div id="accounts-safety-bar" class="swiss-card p-3 px-4 space-y-2.5">
+      <!-- Safety Mode Selector (shown on first run, auto-collapses into the top bar pill after choosing; toggle anytime) -->
+      <div id="accounts-safety-bar" class="opt-hidden swiss-card p-3 px-4 space-y-2.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2 min-w-0">
             <svg class="w-3.5 h-3.5 swiss-text-secondary shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-            <span class="swiss-micro-label swiss-text-secondary">Safety Mode</span>
+            <span class="swiss-micro-label swiss-text-secondary">Choose Safety Mode</span>
             <span id="safety-mode-active-pill" class="swiss-badge font-mono">Manual Active &middot; On Demand</span>
           </div>
-          <span id="safety-mode-summary" class="text-[11px] font-mono swiss-text-muted truncate">Refreshes the active account only when you click Refresh. Zero background polling.</span>
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span id="safety-mode-summary" class="text-[11px] font-mono swiss-text-muted truncate">Refreshes the active account only when you click Refresh. Zero background polling.</span>
+            <button type="button" id="btn-hide-safety-bar" onclick="dismissSafetyModePicker()" class="swiss-btn h-6 px-2 text-[10.5px] shrink-0" title="Collapse into the compact Safety Mode pill above">
+              Hide
+            </button>
+          </div>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-3 gap-2" role="radiogroup" aria-label="Safety and quota polling mode">
-          <button type="button" id="safety-mode-btn-off" data-safety-mode="off" role="radio" aria-checked="false" onclick="updateQuotaPollingMode('off')" class="safety-mode-btn">
+          <button type="button" id="safety-mode-btn-off" data-safety-mode="off" role="radio" aria-checked="false" onclick="selectSafetyModeFromCard('off')" class="safety-mode-btn">
             <div class="safety-mode-head">
               <span class="safety-mode-title-wrap">
                 <span class="safety-mode-dot" aria-hidden="true"></span>
@@ -155,7 +165,7 @@
             <div class="safety-mode-desc">Zero Google calls &amp; zero credential reads. Offline analytics &amp; HUD only.</div>
           </button>
 
-          <button type="button" id="safety-mode-btn-manual_active" data-safety-mode="manual_active" role="radio" aria-checked="true" onclick="updateQuotaPollingMode('manual_active')" class="safety-mode-btn active active-manual">
+          <button type="button" id="safety-mode-btn-manual_active" data-safety-mode="manual_active" role="radio" aria-checked="true" onclick="selectSafetyModeFromCard('manual_active')" class="safety-mode-btn active active-manual">
             <div class="safety-mode-head">
               <span class="safety-mode-title-wrap">
                 <span class="safety-mode-dot" aria-hidden="true"></span>
@@ -166,7 +176,7 @@
             <div class="safety-mode-desc">Checks active account only when you click Refresh. No background polling.</div>
           </button>
 
-          <button type="button" id="safety-mode-btn-active_auto_5m" data-safety-mode="active_auto_5m" role="radio" aria-checked="false" onclick="updateQuotaPollingMode('active_auto_5m')" class="safety-mode-btn">
+          <button type="button" id="safety-mode-btn-active_auto_5m" data-safety-mode="active_auto_5m" role="radio" aria-checked="false" onclick="selectSafetyModeFromCard('active_auto_5m')" class="safety-mode-btn">
             <div class="safety-mode-head">
               <span class="safety-mode-title-wrap">
                 <span class="safety-mode-dot" aria-hidden="true"></span>
