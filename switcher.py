@@ -694,10 +694,15 @@ def get_antigravity_hub_user_agent():
 
 def recompute_cached_reset_deltas(quotas_dict):
     """
-    Recomputes human-readable reset deltas for already-cached quota payloads.
+    Recomputes human-readable reset deltas and locally auto-resets elapsed cycles
+    for already-cached quota payloads.
 
-    Purely local clock math (zero network calls, zero credential reads) so cached payloads never
-    show a stale "resets in ..." countdown.
+    Purely local clock math (zero network calls, zero credential reads):
+      - Keeps future countdowns fresh ("resets in ...").
+      - Once a 5h or weekly bucket's `resetTime` has passed (`delta == "Ready"`),
+        automatically restores `remaining` to 100.0% and clears the stale past
+        timestamp so standby accounts reflect their refilled cycle immediately.
+      - If a group's weekly cycle has reset, its 5h window is also restored to 100.0%.
     """
     if not isinstance(quotas_dict, dict):
         return quotas_dict
@@ -708,6 +713,7 @@ def recompute_cached_reset_deltas(quotas_dict):
             group = acc_data.get(group_key)
             if not isinstance(group, dict):
                 continue
+            weekly_auto_reset = False
             for bucket_key in ("5h", "weekly"):
                 bucket = group.get(bucket_key)
                 if not isinstance(bucket, dict):
@@ -716,8 +722,23 @@ def recompute_cached_reset_deltas(quotas_dict):
                 if not reset_time:
                     continue
                 delta, local_target = parse_reset_delta(reset_time)
-                bucket["resetDelta"] = delta
-                bucket["resetLocalTime"] = local_target
+                if delta == "Ready":
+                    bucket["remaining"] = 100.0
+                    bucket["resetDelta"] = "Ready"
+                    bucket["resetLocalTime"] = ""
+                    bucket["autoReset"] = True
+                    if bucket_key == "weekly":
+                        weekly_auto_reset = True
+                else:
+                    bucket["resetDelta"] = delta
+                    bucket["resetLocalTime"] = local_target
+            if weekly_auto_reset:
+                b5h = group.get("5h")
+                if isinstance(b5h, dict) and (b5h.get("remaining") is None or b5h.get("remaining", 100.0) < 100.0):
+                    b5h["remaining"] = 100.0
+                    b5h["resetDelta"] = "Ready"
+                    b5h["resetLocalTime"] = ""
+                    b5h["autoReset"] = True
     return quotas_dict
 
 
@@ -1001,6 +1022,8 @@ def fetch_quota_summary(email, force_refresh=False, allow_live_cred=True):
     if not access_token or _is_token_expired(tok_obj):
         if is_live_active and cli_error:
             return {"error": cli_error}
+        if not is_live_active:
+            return {"error": "Saved session expired — switch to this account to refresh"}
         return {"error": "Session token expired — open Antigravity to refresh"}
 
     ua = get_antigravity_hub_user_agent()
@@ -1013,6 +1036,8 @@ def fetch_quota_summary(email, force_refresh=False, allow_live_cred=True):
         )
     except urllib.error.HTTPError as e:
         if e.code == 401:
+            if not is_live_active:
+                return {"error": "Saved session expired — switch to this account to refresh"}
             return {"error": "Session token expired — open Antigravity to refresh"}
         tier_info, project = (None, "")
     except Exception:
@@ -1040,6 +1065,8 @@ def fetch_quota_summary(email, force_refresh=False, allow_live_cred=True):
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 # Never loop with a refresh: the official IDE owns token renewal.
+                if not is_live_active:
+                    return {"error": "Saved session expired — switch to this account to refresh"}
                 return {"error": "Session token expired — open Antigravity to refresh"}
             if e.code == 403:
                 until = time.time() + _FORBIDDEN_COOLDOWN_SEC

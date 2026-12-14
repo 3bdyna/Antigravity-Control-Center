@@ -627,6 +627,48 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
             app._LAST_ACTIVE_QUOTA_ATTEMPT.pop(email, None)
             switcher._QUOTA_CACHE_TIME.pop(email, None)
 
+    def test_recompute_cached_reset_deltas_auto_resets_elapsed_5h_and_weekly_cycles(self):
+        from datetime import datetime, timedelta, timezone
+
+        now_utc = datetime.now(timezone.utc)
+        past_ts = (now_utc - timedelta(minutes=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        future_ts = (now_utc + timedelta(days=3, hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        payload = {
+            "standby_5h@example.com": {
+                "gemini": {
+                    "5h": {"remaining": 1.58, "resetTime": past_ts, "resetDelta": "2m", "resetLocalTime": "Today, 10:00 AM"},
+                    "weekly": {"remaining": 35.32, "resetTime": future_ts, "resetDelta": "old", "resetLocalTime": "old"},
+                },
+                "claude": {
+                    "5h": {"remaining": 20.0, "resetTime": future_ts, "resetDelta": "old", "resetLocalTime": "old"},
+                    "weekly": {"remaining": 10.0, "resetTime": past_ts, "resetDelta": "1m", "resetLocalTime": "Today, 10:00 AM"},
+                },
+            }
+        }
+
+        res = switcher.recompute_cached_reset_deltas(payload)
+        gem = res["standby_5h@example.com"]["gemini"]
+        cla = res["standby_5h@example.com"]["claude"]
+
+        # Elapsed 5h cycle auto-resets to 100% Ready while future weekly stays intact.
+        self.assertEqual(gem["5h"]["remaining"], 100.0)
+        self.assertEqual(gem["5h"]["resetDelta"], "Ready")
+        self.assertEqual(gem["5h"]["resetLocalTime"], "")
+        self.assertTrue(gem["5h"]["autoReset"])
+        self.assertEqual(gem["weekly"]["remaining"], 35.32)
+        self.assertNotEqual(gem["weekly"]["resetDelta"], "Ready")
+
+        # Elapsed weekly cycle auto-resets both weekly and its 5h window to 100% Ready.
+        self.assertEqual(cla["weekly"]["remaining"], 100.0)
+        self.assertEqual(cla["weekly"]["resetDelta"], "Ready")
+        self.assertEqual(cla["weekly"]["resetLocalTime"], "")
+        self.assertTrue(cla["weekly"]["autoReset"])
+        self.assertEqual(cla["5h"]["remaining"], 100.0)
+        self.assertEqual(cla["5h"]["resetDelta"], "Ready")
+        self.assertEqual(cla["5h"]["resetLocalTime"], "")
+        self.assertTrue(cla["5h"]["autoReset"])
+
 
 if __name__ == "__main__":
     unittest.main()

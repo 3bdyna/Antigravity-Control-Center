@@ -588,21 +588,6 @@ let currentState = null;
           </button>`;
         }
 
-        // Per-card single-account quota refresh (standby/saved cards only — the active
-        // account is refreshed from the header button). Disabled in Local-Only Safe Mode.
-        let singleRefreshBtn = '';
-        if (!isActive) {
-          const pollOff = _isQuotaPollingOff();
-          const singleRefreshTitle = pollOff
-            ? 'Quota refresh is disabled in Local-Only Safe Mode'
-            : 'Refresh this account\u2019s quota now';
-          singleRefreshBtn = `<button type="button" data-refresh-acc="${acc}" onclick="refreshSingleAccount('${acc}', this)" title="${singleRefreshTitle}" aria-label="Refresh quota for ${acc}"` +
-            (pollOff ? ' disabled style="opacity: 0.4; cursor: not-allowed;"' : '') +
-            ` class="swiss-btn h-6 w-6 swiss-text-muted flex items-center justify-center shrink-0">
-              <svg class="refresh-acc-icon w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-            </button>`;
-        }
-
         const isDup = q.is_duplicate || (q.google_account && q.google_account !== acc);
         let dupWarning = '';
         if (isDup) {
@@ -659,7 +644,6 @@ let currentState = null;
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 ${actionBtn}
-                ${singleRefreshBtn}
                 ${hideBtn}
                 ${deleteBtn}
               </div>
@@ -860,33 +844,6 @@ let currentState = null;
       } catch (e) {
         showToast('Quota refresh failed: ' + e.message, 'error', 4000);
       } finally {
-        if (icon) setTimeout(() => icon.classList.remove('animate-spin'), 400);
-      }
-    }
-
-    // Per-card refresh: ONE explicit standby/saved account, sequentially.
-    async function refreshSingleAccount(email, btn) {
-      if (!email) return;
-      if (_isQuotaPollingOff()) {
-        showToast('Local-Only Safe Mode is active — quota refresh is disabled (0 Google API requests).', 'info', 4500);
-        return;
-      }
-      const icon = btn ? btn.querySelector('.refresh-acc-icon') : null;
-      if (btn) btn.disabled = true;
-      if (icon) icon.classList.add('animate-spin');
-      try {
-        const res = await fetch('/api/refresh-quotas?email=' + encodeURIComponent(email));
-        const d = await res.json();
-        if (d && d.quotas) _applyQuotaRefreshResult(d);
-        if (d && d.ok !== false) {
-          showToast(`Quota refreshed for <strong>${email}</strong>`, 'success', 2500);
-        } else {
-          _showQuotaRefreshError(d);
-        }
-      } catch (e) {
-        showToast('Quota refresh failed: ' + e.message, 'error', 4000);
-      } finally {
-        if (btn) btn.disabled = false;
         if (icon) setTimeout(() => icon.classList.remove('animate-spin'), 400);
       }
     }
