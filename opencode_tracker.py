@@ -1442,7 +1442,6 @@ def _probe_status(db_path, now_ms):
                 )
 
         stream_cutoff = now_ms - _ACTIVE_STREAM_WINDOW_MS
-        stream_cutoff = now_ms - _ACTIVE_STREAM_WINDOW_MS
         providers = set(str(value) for value in session_provider.values())
         go_sessions = {
             sid for sid, provider in session_provider.items() if provider == "opencode-go"
@@ -1578,8 +1577,6 @@ def get_opencode_status(enabled=True, db_path=None, models_path=None):
                 result.update(_status_from_state(state))
                 _cache_store(_STATUS_CACHE, (db_key, signature), result)
                 return result
-            probed = {}
-        elif not db_exists:
             probed = {}
         result.update(probed)
         _cache_store(_STATUS_CACHE, (db_key, signature), result)
@@ -1875,6 +1872,7 @@ def get_opencode_summary(time_range="month", scope="all", model_filter="all",
     except OSError:
         models_mtime = 0
     cache_key = (db_key, signature, models_mtime, time_range, scope, model_filter)
+    _note_signature(db_key, signature)
 
     with _LOCK:
         cached_summary = _SUMMARY_CACHE.get(cache_key)
@@ -2083,7 +2081,7 @@ def get_opencode_summary(time_range="month", scope="all", model_filter="all",
             "avg_context_per_session": totals["avg_context_per_session"],
             "avg_context_per_turn": totals["avg_context_per_turn"],
         }
-        _SUMMARY_CACHE[cache_key] = summary
+        _cache_store(_SUMMARY_CACHE, cache_key, summary, cap=_SUMMARY_CACHE_CAP)
     return summary
 
 
@@ -2099,6 +2097,7 @@ def get_opencode_heatmap(scope="all", model_filter="all", db_path=None, models_p
     db_key = str(Path(db_path).resolve())
     signature = _db_signature(db_path)
     cache_key = (db_key, signature, today_str, scope, model_filter)
+    _note_signature(db_key, signature)
 
     with _LOCK:
         cached = _HEATMAP_CACHE.get(cache_key)
@@ -2109,7 +2108,6 @@ def get_opencode_heatmap(scope="all", model_filter="all", db_path=None, models_p
 
         day_totals = {}
         day_models = {}
-        counts = {}
         for turn in turns:
             day = turn["day"]
             if not day or len(day) != 10 or day < start_str or day > today_str:
@@ -2132,7 +2130,6 @@ def get_opencode_heatmap(scope="all", model_filter="all", db_path=None, models_p
             model = turn.get("model") or "Unknown"
             models_for_day = day_models.setdefault(day, {})
             models_for_day[model] = models_for_day.get(model, 0) + turn["total_tokens"]
-            counts[day] = counts.get(day, 0) + 1
 
         result = []
         for offset in range(365):
@@ -2184,6 +2181,7 @@ def get_opencode_hourly(time_range="month", scope="all", model_filter="all",
     db_key = str(Path(db_path).resolve())
     signature = _db_signature(db_path)
     cache_key = (db_key, signature, now_dt.strftime("%Y-%m-%d"), time_range, scope, model_filter)
+    _note_signature(db_key, signature)
 
     with _LOCK:
         cached = _HOURLY_CACHE.get(cache_key)
@@ -2234,6 +2232,7 @@ def get_opencode_sessions(limit=50, scope="all", include_subagents=True,
     except OSError:
         models_mtime = 0
     cache_key = (db_key, signature, models_mtime, scope, bool(include_subagents), int(now_ms // 15000))
+    _note_signature(db_key, signature)
 
     with _LOCK:
         cached = _SESSIONS_CACHE.get(cache_key)
@@ -3241,8 +3240,7 @@ def _build_monthly_pace(monthly_window, db_path=None, models_path=None, now_dt=N
     }
 
 
-def _build_local_go_summary(db_path=None, models_path=None):
-    """Condense this month's local OpenCode Go analytics into a small dict."""
+def _compute_local_go_summary(db_path=None, models_path=None):
     summary = {}
     status = {}
     try:
@@ -3285,6 +3283,35 @@ def _build_local_go_summary(db_path=None, models_path=None):
         "decode_tok_s": round(_to_float(speed.get("decode_tok_s"), 0.0), 2),
         "active_workers": _to_int(status.get("active_workers"), 0),
     }
+
+
+def _build_local_go_summary(db_path=None, models_path=None):
+    """Condense this month's local OpenCode Go analytics into a small dict.
+
+    Cached by ``(db_signature, models_mtime, current_month)`` so repeated
+    ``/api/status`` polls do not recompute it; the short TTL keeps the
+    time-sensitive active-worker count reasonably fresh.
+    """
+    db_path = db_path or get_opencode_db_path()
+    models_path = models_path or get_opencode_models_cache_path()
+    db_key = str(Path(db_path).resolve())
+    signature = _db_signature(db_path)
+    _note_signature(db_key, signature)
+    try:
+        models_mtime = os.stat(models_path).st_mtime_ns
+    except OSError:
+        models_mtime = 0
+    month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+    cache_key = (db_key, signature, models_mtime, month_key)
+    now_ts = time.time()
+    with _LOCK:
+        entry = _LOCAL_GO_CACHE.get(cache_key)
+        if entry is not None and (now_ts - entry[0]) < _LOCAL_GO_TTL_SEC:
+            return dict(entry[1])
+    payload = _compute_local_go_summary(db_path, models_path)
+    with _LOCK:
+        _cache_store(_LOCAL_GO_CACHE, cache_key, (now_ts, payload))
+    return dict(payload)
 
 
 def _go_usage_key(db_path, auth_path):

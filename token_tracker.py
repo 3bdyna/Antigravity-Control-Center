@@ -530,18 +530,20 @@ def parse_legacy_chat_file(file_path, active_account="default"):
 # most once every 5 minutes (and once on boot) instead of every poll tick.
 _LEGACY_SCAN_LOCK = threading.Lock()
 _LEGACY_FILES_CACHE = None
+_LEGACY_FILES_DIR = None
 _LEGACY_LAST_SCAN_TS = 0.0
 _LEGACY_SCAN_INTERVAL_SEC = 300.0
 
 
 def _legacy_chat_files(force=False):
     """Returns legacy .gemini/tmp/*/chats/*.* files, throttled to one scan / 300s."""
-    global _LEGACY_FILES_CACHE, _LEGACY_LAST_SCAN_TS
+    global _LEGACY_FILES_CACHE, _LEGACY_FILES_DIR, _LEGACY_LAST_SCAN_TS
     now = time.monotonic()
     with _LEGACY_SCAN_LOCK:
         if (
             not force
             and _LEGACY_FILES_CACHE is not None
+            and _LEGACY_FILES_DIR == TMP_DIR
             and (now - _LEGACY_LAST_SCAN_TS) < _LEGACY_SCAN_INTERVAL_SEC
         ):
             return _LEGACY_FILES_CACHE
@@ -568,6 +570,7 @@ def _legacy_chat_files(force=False):
         except Exception:
             pass
         _LEGACY_FILES_CACHE = files
+        _LEGACY_FILES_DIR = TMP_DIR
         _LEGACY_LAST_SCAN_TS = now
         return files
 
@@ -1364,11 +1367,56 @@ def _line_may_describe_compaction(line):
     """
     Cheap pre-filter: skip json.loads() on lines that cannot be compaction
     checkpoints. The stored step `type` is 'CHECKPOINT' and `source` is 'SYSTEM'.
+    Works on both str and bytes lines and avoids lowercasing the common case.
     """
+    if isinstance(line, bytes):
+        if b"CHECKPOINT" in line or b"SYSTEM" in line:
+            return True
+        if b"ompaction" in line or b"runcated" in line:
+            low = line.lower()
+            return b"compaction" in low or b"truncated" in low
+        return False
     if "CHECKPOINT" in line or "SYSTEM" in line:
         return True
-    lowered = line.lower()
-    return "compaction" in lowered or "truncated" in lowered
+    if "compaction" in line or "truncated" in line:
+        return True
+    if "ompaction" in line or "runcated" in line:
+        low = line.lower()
+        return "compaction" in low or "truncated" in low
+    return False
+
+
+def _scan_compaction_events(tp):
+    """
+    Single binary pass over a transcript counting compaction events and
+    collecting their step_index values -> (count, set(step_indices)).
+    Binary iteration skips UTF-8 decoding for lines that cannot match.
+    """
+    count = 0
+    steps = set()
+    try:
+        with open(tp, "rb") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                if not _line_may_describe_compaction(line):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                t = obj.get("type", "")
+                src = obj.get("source", "")
+                c = str(obj.get("content", "")).lower()
+                if (t == "CHECKPOINT" and ("compaction" in c or "resuming from" in c)) or \
+                   (src == "SYSTEM" and ("# resuming from a compaction" in c or "truncated to fit within the context window" in c)):
+                    count += 1
+                    st_idx = obj.get("step_index")
+                    if st_idx is not None:
+                        steps.add(st_idx)
+    except Exception:
+        pass
+    return count, steps
 
 
 def resolve_session_title(session_id: str, metadata_cache: dict = None) -> tuple:
@@ -1406,7 +1454,7 @@ def resolve_session_title(session_id: str, metadata_cache: dict = None) -> tuple
 def _read_title_from_transcript(tp):
     """Parses the first user prompt out of a transcript. Returns tuple or None."""
     try:
-        with open(tp, "r", encoding="utf-8", errors="ignore") as f:
+        with open(tp, "rb") as f:
             for idx, line in enumerate(f):
                 if idx > 25:
                     break
@@ -1448,30 +1496,11 @@ def count_session_compactions(session_id: str) -> int:
     if hit is not None and hit[0] == sig:
         return hit[1]
 
-    count = 0
-    try:
-        with open(tp, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                if not _line_may_describe_compaction(line):
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                t = obj.get("type", "")
-                src = obj.get("source", "")
-                c = str(obj.get("content", "")).lower()
-                if t == "CHECKPOINT" and ("compaction" in c or "resuming from" in c):
-                    count += 1
-                elif src == "SYSTEM" and ("# resuming from a compaction" in c or "truncated to fit within the context window" in c):
-                    count += 1
-    except Exception:
-        pass
+    count, steps = _scan_compaction_events(tp)
 
     with _TRANSCRIPT_CACHE_LOCK:
         _bounded_put(_COMPACTION_COUNT_CACHE, tp, (sig, count))
+        _bounded_put(_COMPACTION_STEPS_CACHE, tp, (sig, steps))
     return count
 
 
@@ -1490,32 +1519,12 @@ def get_session_compaction_steps(session_id: str) -> set:
     if hit is not None and hit[0] == sig:
         return set(hit[1])
 
-    steps = set()
-    try:
-        with open(tp, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                if not _line_may_describe_compaction(line):
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                t = obj.get("type", "")
-                src = obj.get("source", "")
-                c = str(obj.get("content", "")).lower()
-                if (t == "CHECKPOINT" and ("compaction" in c or "resuming from" in c)) or \
-                   (src == "SYSTEM" and ("# resuming from a compaction" in c or "truncated to fit within the context window" in c)):
-                    st_idx = obj.get("step_index")
-                    if st_idx is not None:
-                        steps.add(st_idx)
-    except Exception:
-        pass
+    count, steps = _scan_compaction_events(tp)
 
     with _TRANSCRIPT_CACHE_LOCK:
+        _bounded_put(_COMPACTION_COUNT_CACHE, tp, (sig, count))
         _bounded_put(_COMPACTION_STEPS_CACHE, tp, (sig, steps))
-    return steps
+    return set(steps)
 
 def get_recent_sessions(limit=25, account=None, include_purged=False, include_subagents=False):
     """
@@ -1605,9 +1614,13 @@ def _build_recent_sessions(limit=25, account=None, include_purged=False, include
         
         m = meta_cache.get(sid, {}) if meta_cache else {}
         is_sub = bool(m.get("is_subagent") or m.get("parent_id") or m.get("agent_name"))
-        tp = os.path.join(BRAIN_DIR, sid, ".system_generated", "logs", "transcript.jsonl")
-        has_transcript = os.path.exists(tp)
         in_meta = sid in meta_cache if meta_cache else False
+        # A session present in conversation_summaries.db is never considered
+        # purged, so skip the transcript existence stat for those rows.
+        if in_meta:
+            has_transcript = True
+        else:
+            has_transcript = _file_signature(_transcript_path(sid)) is not None
         is_purged = not in_meta and not has_transcript
         
         title, is_sub_res, agent_name = resolve_session_title(sid, meta_cache)
@@ -3332,26 +3345,32 @@ def _collect_local_transcript_files(home_dir):
         if not os.path.isdir(bdir):
             continue
         try:
-            entries = os.scandir(bdir)
-        except Exception:
+            with os.scandir(bdir) as entries:
+                for entry in entries:
+                    try:
+                        if not entry.is_dir():
+                            continue
+                    except OSError:
+                        continue
+                    logs_dir = os.path.join(entry.path, ".system_generated", "logs")
+                    chosen = None
+                    # Cheap existence probe (no realpath / _getfinalpathname syscalls).
+                    for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+                        cand = os.path.join(logs_dir, fname)
+                        try:
+                            if os.path.isfile(cand):
+                                chosen = cand
+                                break
+                        except OSError:
+                            continue
+                    if not chosen:
+                        continue
+                    norm_key = os.path.normcase(chosen)
+                    if norm_key not in seen_files:
+                        seen_files.add(norm_key)
+                        files.append(chosen)
+        except OSError:
             continue
-        for entry in entries:
-            if not entry.is_dir():
-                continue
-            logs_dir = os.path.join(entry.path, ".system_generated", "logs")
-            full_p = os.path.join(logs_dir, "transcript_full.jsonl")
-            basic_p = os.path.join(logs_dir, "transcript.jsonl")
-            chosen = full_p if os.path.isfile(full_p) else (basic_p if os.path.isfile(basic_p) else None)
-            if not chosen:
-                continue
-            try:
-                real_p = os.path.realpath(chosen)
-            except Exception:
-                real_p = os.path.abspath(chosen)
-            norm_key = real_p.lower() if os.name == "nt" else real_p
-            if norm_key not in seen_files:
-                seen_files.add(norm_key)
-                files.append(chosen)
     return files
 
 
@@ -3372,27 +3391,27 @@ def _load_agy_fast_disk_cache():
         if _AGY_FAST_FILE_CACHE_LOADED:
             return
         _AGY_FAST_FILE_CACHE_LOADED = True
-    try:
-        if not os.path.isfile(_AGY_FAST_FILE_CACHE_PATH):
-            return
-        with open(_AGY_FAST_FILE_CACHE_PATH, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if not isinstance(raw, dict):
-            return
-        loaded = {}
-        for k, entry in raw.items():
-            if not (isinstance(entry, list) and len(entry) == 3):
-                continue
-            mtime_ns, fsize, parsed = entry
-            if isinstance(parsed, dict) and isinstance(parsed.get("session_days"), list):
-                parsed = dict(parsed)
-                parsed["session_days"] = set(parsed["session_days"])
-            loaded[k] = ((int(mtime_ns), int(fsize)), parsed)
-        with _AGY_FAST_CACHE_LOCK:
-            for k, v in loaded.items():
-                _AGY_FAST_FILE_CACHE.setdefault(k, v)
-    except Exception:
-        pass
+        try:
+            if not os.path.isfile(_AGY_FAST_FILE_CACHE_PATH):
+                return
+            with open(_AGY_FAST_FILE_CACHE_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return
+            for k, entry in raw.items():
+                if not (isinstance(entry, list) and len(entry) == 3):
+                    continue
+                mtime_ns, fsize, parsed = entry
+                if isinstance(parsed, dict) and isinstance(parsed.get("session_days"), list):
+                    parsed = dict(parsed)
+                    parsed["session_days"] = set(parsed["session_days"])
+                try:
+                    sig = (int(mtime_ns), int(fsize))
+                except (TypeError, ValueError):
+                    continue
+                _AGY_FAST_FILE_CACHE.setdefault(k, (sig, parsed))
+        except Exception:
+            pass
 
 
 def _save_agy_fast_disk_cache(live_keys):
@@ -3630,6 +3649,7 @@ def evict_caches():
     global _METADATA_CACHE_SIG, _METADATA_CACHE_VALUE
     global _CONTEXT_MODE_CACHE_SIG, _CONTEXT_MODE_CACHE_TS, _CONTEXT_MODE_CACHE_VALUE
     global _AGY_FAST_SUMMARY_CACHE, _AGY_FAST_SUMMARY_TS, _AGY_FAST_FILE_CACHE_LOADED
+    global _LEGACY_FILES_CACHE, _LEGACY_FILES_DIR, _LEGACY_LAST_SCAN_TS
     with _QUERY_CACHE_LOCK:
         _QUERY_CACHE.clear()
     with _METADATA_CACHE_LOCK:
@@ -3648,6 +3668,10 @@ def evict_caches():
         _AGY_FAST_FILE_CACHE_LOADED = False
         _AGY_FAST_SUMMARY_CACHE = None
         _AGY_FAST_SUMMARY_TS = 0.0
+    with _LEGACY_SCAN_LOCK:
+        _LEGACY_FILES_CACHE = None
+        _LEGACY_FILES_DIR = None
+        _LEGACY_LAST_SCAN_TS = 0.0
 
 
 
