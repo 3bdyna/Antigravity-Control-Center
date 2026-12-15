@@ -83,6 +83,8 @@ button {
 
 html,
 body {
+  height: 100%;
+  overflow: hidden;
   background-color: var(--bg-canvas) !important;
   color: var(--text-primary) !important;
   font-family: var(--font-sans) !important;
@@ -90,9 +92,15 @@ body {
   -webkit-user-select: none;
   margin: 0;
   padding: 0;
-  overflow-x: hidden;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+.app-scroll-container {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 /* Typography & Tabular Numerals */

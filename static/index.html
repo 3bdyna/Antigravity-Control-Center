@@ -8,7 +8,7 @@
   <link rel="stylesheet" href="/static/tailwind.css">
   <link rel="stylesheet" href="/static/styles.css?v=15">
 </head>
-<body class="bg-canvas swiss-text-primary min-h-screen flex flex-col antialiased">
+<body class="bg-canvas swiss-text-primary h-full flex flex-col antialiased">
 
   <!-- Top Navigation & Native Frameless Header (Click anywhere to drag) -->
   <header id="header-bar" class="titlebar sticky top-0 z-50 flex items-center justify-between px-4 shrink-0 select-none">
@@ -72,8 +72,9 @@
     </div>
   </header>
 
-  <!-- Main Container -->
-  <main class="flex-1 max-w-6xl w-full mx-auto p-3.5 md:p-4 space-y-3.5">
+  <!-- Main Scrollable Container -->
+  <div id="app-scroll-container" class="app-scroll-container">
+  <main class="max-w-6xl w-full mx-auto p-3.5 md:p-4 space-y-3.5">
 
     <!-- Legacy Patch Notice (dismissible; shown only when a legacy app.asar patch is detected) -->
     <div id="legacy-patch-banner" class="opt-hidden swiss-card p-3 px-4 flex flex-wrap items-center justify-between gap-3" style="border-left: 3px solid var(--amber-text);">
@@ -1109,6 +1110,7 @@
     </section>
 
   </main>
+  </div>
 
   <!-- Toast Notification Container -->
   <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 pointer-events-none"></div>
