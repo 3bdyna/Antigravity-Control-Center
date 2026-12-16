@@ -3079,9 +3079,11 @@ def _build_monthly_pace(monthly_window, db_path=None, models_path=None, now_dt=N
     if percent_used <= 0.0:
         projected_pct = 0.0
     else:
-        effective_elapsed = max(elapsed_sec, 86400.0)
+        # Match OpenCode Console's daily-average pace by counting completed
+        # 24h cycle days (minimum 1) rather than intra-day fractional seconds.
+        completed_days = max(1, int(elapsed_sec // 86400.0))
         projected_pct = round(
-            min(999.0, percent_used * (total_sec / effective_elapsed)), 1
+            min(999.0, percent_used * (total_days / completed_days)), 1
         )
 
     elapsed_days = round(elapsed_sec / 86400.0, 2)

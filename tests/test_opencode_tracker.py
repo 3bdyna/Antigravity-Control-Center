@@ -1415,13 +1415,12 @@ class TestOpenCodeMonthlyPace(GoUsageFixtureMixin, OpenCodeTrackerTestBase):
         for earlier, later in zip(pace["points"], pace["points"][1:]):
             self.assertGreaterEqual(later["used_pct"], earlier["used_pct"])
 
-        # Projection stays anchored to the live percentage and elapsed window.
+        # Projection stays anchored to the live percentage and completed cycle days.
         start = datetime.fromisoformat(pace["cycle_start"])
-        end = datetime.fromisoformat(pace["cycle_end"])
         now = datetime.now(timezone.utc)
+        completed_days = max(1, int((now - start).total_seconds() // 86400.0))
         expected = round(
-            min(999.0, 10.0 * ((end - start).total_seconds()
-                               / max(86400.0, (now - start).total_seconds()))), 1
+            min(999.0, 10.0 * (pace["total_days"] / completed_days)), 1
         )
         self.assertAlmostEqual(pace["projected_pct"], expected, delta=0.2)
 
