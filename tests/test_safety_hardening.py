@@ -669,6 +669,28 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
         self.assertEqual(cla["5h"]["resetLocalTime"], "")
         self.assertTrue(cla["5h"]["autoReset"])
 
+    def test_opencode_usage_refresh_invalidates_cached_status_and_sets_no_store(self):
+        import io
+        handler = object.__new__(app.LocalApiHandler)
+        handler.path = "/api/opencode/usage?refresh=1"
+        handler.headers = {"Origin": "http://127.0.0.1:28795"}
+        handler.wfile = io.BytesIO()
+        sent_headers = []
+        handler.send_response = mock.MagicMock()
+        handler.send_header = lambda k, v: sent_headers.append((k, v))
+        handler.end_headers = mock.MagicMock()
+
+        with mock.patch.object(app, "_opencode_enabled", return_value=True), \
+             mock.patch.object(app, "_opencode_go_usage", return_value={"available": True, "fetched_at": "2026-12-16T19:50:00"}) as m_usage, \
+             mock.patch.object(app, "broadcast_status_event") as m_bcast, \
+             mock.patch.object(app.LocalApiHandler, "cached_status", {"stale": True}):
+            handler.do_GET()
+            self.assertIsNone(app.LocalApiHandler.cached_status)
+
+        m_usage.assert_called_once_with(force_refresh=True, allow_network=True)
+        m_bcast.assert_called_once()
+        self.assertIn(("Cache-Control", "no-store"), sent_headers)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -673,6 +673,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         if use_gzip:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
@@ -908,7 +909,11 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"available": False, "detected": False, "enabled": False})
                 return
             refresh = qs.get("refresh", ["0"])[0] == "1"
-            self.send_json(_opencode_go_usage(force_refresh=refresh, allow_network=True))
+            payload = _opencode_go_usage(force_refresh=refresh, allow_network=True)
+            if refresh:
+                LocalApiHandler.cached_status = None
+                broadcast_status_event()
+            self.send_json(payload)
             return
 
         if path == "/api/opencode/summary":

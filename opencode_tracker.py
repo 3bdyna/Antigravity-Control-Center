@@ -3285,7 +3285,7 @@ def _compute_local_go_summary(db_path=None, models_path=None):
     }
 
 
-def _build_local_go_summary(db_path=None, models_path=None):
+def _build_local_go_summary(db_path=None, models_path=None, force_refresh=False):
     """Condense this month's local OpenCode Go analytics into a small dict.
 
     Cached by ``(db_signature, models_mtime, current_month)`` so repeated
@@ -3304,10 +3304,11 @@ def _build_local_go_summary(db_path=None, models_path=None):
     month_key = datetime.now(timezone.utc).strftime("%Y-%m")
     cache_key = (db_key, signature, models_mtime, month_key)
     now_ts = time.time()
-    with _LOCK:
-        entry = _LOCAL_GO_CACHE.get(cache_key)
-        if entry is not None and (now_ts - entry[0]) < _LOCAL_GO_TTL_SEC:
-            return dict(entry[1])
+    if not force_refresh:
+        with _LOCK:
+            entry = _LOCAL_GO_CACHE.get(cache_key)
+            if entry is not None and (now_ts - entry[0]) < _LOCAL_GO_TTL_SEC:
+                return dict(entry[1])
     payload = _compute_local_go_summary(db_path, models_path)
     with _LOCK:
         _cache_store(_LOCAL_GO_CACHE, cache_key, (now_ts, payload))
@@ -3386,7 +3387,9 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
         cached_at = _GO_USAGE_CACHE_AT.get(cache_key, 0.0)
     cache_age = now_ts - cached_at
 
-    local = _build_local_go_summary(db_path=db_path, models_path=models_path)
+    local = _build_local_go_summary(
+        db_path=db_path, models_path=models_path, force_refresh=force_refresh
+    )
 
     def _remember(payload):
         with _GO_USAGE_LOCK:

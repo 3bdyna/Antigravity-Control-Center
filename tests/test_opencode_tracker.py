@@ -1548,6 +1548,30 @@ class TestOpenCodeMonthlyPace(GoUsageFixtureMixin, OpenCodeTrackerTestBase):
         self.assertNotIn(self.TOKEN, dumped)
         self.assertNotIn("Bearer", dumped)
 
+    def test_force_refresh_bypasses_local_go_summary_cache(self):
+        conn = self.create_v2_db()
+        self.add_credential_table(conn)
+        conn.close()
+        self.write_models()
+
+        with mock.patch.object(
+            ot, "_compute_local_go_summary",
+            side_effect=[{"month_turns": 1}, {"month_turns": 2}],
+        ) as m_compute:
+            first = ot._build_local_go_summary(
+                db_path=self.db_path, models_path=self.models_path, force_refresh=False
+            )
+            cached = ot._build_local_go_summary(
+                db_path=self.db_path, models_path=self.models_path, force_refresh=False
+            )
+            forced = ot._build_local_go_summary(
+                db_path=self.db_path, models_path=self.models_path, force_refresh=True
+            )
+        self.assertEqual(first["month_turns"], 1)
+        self.assertEqual(cached["month_turns"], 1)
+        self.assertEqual(forced["month_turns"], 2)
+        self.assertEqual(m_compute.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
