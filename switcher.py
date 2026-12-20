@@ -840,7 +840,17 @@ def _parse_agy_usage_json(raw_stdout):
     return summary if summary else None
 
 
-def _get_agy_cli_signed_in_email(agy_exe, clean_env, creationflags, timeout_sec=8.0):
+def _hidden_startupinfo():
+    """Return a Windows STARTUPINFO that hides any inherited/child console windows."""
+    if os.name != "nt":
+        return None
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0  # SW_HIDE
+    return si
+
+
+def _get_agy_cli_signed_in_email(agy_exe, clean_env, creationflags, timeout_sec=8.0, startupinfo=None):
     """Return the email reported by `agy login --status`, or None if unavailable."""
     try:
         proc = subprocess.run(
@@ -851,6 +861,7 @@ def _get_agy_cli_signed_in_email(agy_exe, clean_env, creationflags, timeout_sec=
             errors="ignore",
             env=clean_env,
             creationflags=creationflags,
+            startupinfo=startupinfo,
             timeout=timeout_sec,
         )
     except Exception:
@@ -879,10 +890,13 @@ def fetch_quota_via_agy_cli(expected_email=None, timeout_sec=15.0):
 
     clean_env = build_clean_launch_env()
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    startupinfo = _hidden_startupinfo()
 
     with _AGY_CLI_LOCK:
         if expected_email:
-            cli_email = _get_agy_cli_signed_in_email(agy_exe, clean_env, creationflags, timeout_sec=8.0)
+            cli_email = _get_agy_cli_signed_in_email(
+                agy_exe, clean_env, creationflags, timeout_sec=8.0, startupinfo=startupinfo
+            )
             if cli_email and cli_email.strip().lower() != expected_email.strip().lower():
                 return {
                     "error": f"Antigravity CLI is signed in as {cli_email}, not {expected_email}",
@@ -897,6 +911,7 @@ def fetch_quota_via_agy_cli(expected_email=None, timeout_sec=15.0):
                 errors="ignore",
                 env=clean_env,
                 creationflags=creationflags,
+                startupinfo=startupinfo,
                 timeout=timeout_sec,
             )
         except subprocess.TimeoutExpired:
