@@ -889,6 +889,9 @@ def fetch_quota_via_agy_cli(expected_email=None, timeout_sec=15.0):
         return None
 
     clean_env = build_clean_launch_env()
+    # Prevent agy.exe from spawning detached `--bg-updater` -> `agy.exe --version`
+    # every ~15 minutes, which flashes a visible Windows console window on screen.
+    clean_env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     startupinfo = _hidden_startupinfo()
 

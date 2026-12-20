@@ -561,7 +561,10 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
             },
         })
 
+        seen_envs = []
+
         def fake_run_match(cmd, **kwargs):
+            seen_envs.append(kwargs.get("env") or {})
             if "login" in cmd:
                 return mock.Mock(returncode=0, stdout="Signed in as active@example.com (Google OAuth).\n", stderr="")
             return mock.Mock(returncode=0, stdout=sample_json, stderr="")
@@ -570,6 +573,7 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
              mock.patch.object(switcher.subprocess, "run", side_effect=fake_run_match):
             parsed = switcher.fetch_quota_via_agy_cli(expected_email="active@example.com")
 
+        self.assertTrue(seen_envs and all(e.get("AGY_CLI_DISABLE_AUTO_UPDATE") == "1" for e in seen_envs))
         self.assertEqual(parsed["source"], "agy_cli")
         self.assertEqual(parsed["gemini"]["5h"]["remaining"], 10.45)
         self.assertEqual(parsed["gemini"]["weekly"]["remaining"], 67.12)

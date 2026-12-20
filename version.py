@@ -3,7 +3,7 @@
 import sys
 from pathlib import Path
 
-APP_VERSION = "1.4.19"
+APP_VERSION = "1.4.20"
 GITHUB_REPO = "3bdyna/Antigravity-Control-Center"
 
 
