@@ -1970,6 +1970,23 @@ def _find_ui_hwnd():
 
 _PID_BASENAME_CACHE = {}
 _IGNORED_OCCLUDER_CLASSES = frozenset(("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"))
+_ALT_TAB_SWITCHER_CLASSES = frozenset((
+    "XamlExplorerHostIslandWindow",
+    "MultitaskingViewFrame",
+    "TaskSwitcherWnd",
+    "TaskSwitcherOverlayWnd",
+    "ForegroundStaging",
+))
+_ALWAYS_HIDE_SWITCHER_CLASSES = frozenset((
+    "MultitaskingViewFrame",
+    "TaskSwitcherWnd",
+    "TaskSwitcherOverlayWnd",
+))
+_HUD_FOLLOW_INTERVAL_MS = 500
+_HUD_IDLE_INTERVAL_MS = 1200
+_HUD_SETTLE_DELAYS_MS = (30, 90, 180)
+_HUD_SWITCHEND_DELAY_MS = 25
+_HUD_ALT_TAB_MAX_AGE_S = 15.0
 if os.name == "nt":
     import ctypes as _hud_ctypes
     from ctypes import wintypes as _hud_wintypes
@@ -1993,10 +2010,124 @@ if os.name == "nt":
         _hud_wintypes.DWORD,
         _hud_wintypes.DWORD,
     )
+    try:
+        _HUD_USER32 = _hud_ctypes.WinDLL("user32", use_last_error=False)
+        _HUD_USER32.SetWinEventHook.argtypes = [
+            _hud_wintypes.DWORD,
+            _hud_wintypes.DWORD,
+            _hud_wintypes.HMODULE,
+            _HUD_WINEVENTPROC,
+            _hud_wintypes.DWORD,
+            _hud_wintypes.DWORD,
+            _hud_wintypes.DWORD,
+        ]
+        _HUD_USER32.SetWinEventHook.restype = _hud_wintypes.HANDLE
+        _HUD_USER32.UnhookWinEvent.argtypes = [_hud_wintypes.HANDLE]
+        _HUD_USER32.UnhookWinEvent.restype = _hud_wintypes.BOOL
+        _HUD_USER32.GetForegroundWindow.argtypes = []
+        _HUD_USER32.GetForegroundWindow.restype = _hud_wintypes.HWND
+        _HUD_USER32.GetAsyncKeyState.argtypes = [_hud_ctypes.c_int]
+        _HUD_USER32.GetAsyncKeyState.restype = _hud_ctypes.c_short
+        _HUD_USER32.IsWindowVisible.argtypes = [_hud_wintypes.HWND]
+        _HUD_USER32.IsWindowVisible.restype = _hud_wintypes.BOOL
+        _HUD_USER32.IsIconic.argtypes = [_hud_wintypes.HWND]
+        _HUD_USER32.IsIconic.restype = _hud_wintypes.BOOL
+        _HUD_USER32.GetWindowLongW.argtypes = [_hud_wintypes.HWND, _hud_ctypes.c_int]
+        _HUD_USER32.GetWindowLongW.restype = _hud_wintypes.LONG
+        _HUD_USER32.GetWindowRect.argtypes = [_hud_wintypes.HWND, _hud_ctypes.POINTER(_HUD_RECT)]
+        _HUD_USER32.GetWindowRect.restype = _hud_wintypes.BOOL
+        _HUD_USER32.GetWindowThreadProcessId.argtypes = [_hud_wintypes.HWND, _hud_ctypes.POINTER(_hud_wintypes.DWORD)]
+        _HUD_USER32.GetWindowThreadProcessId.restype = _hud_wintypes.DWORD
+        _HUD_USER32.GetClassNameW.argtypes = [_hud_wintypes.HWND, _hud_wintypes.LPWSTR, _hud_ctypes.c_int]
+        _HUD_USER32.GetClassNameW.restype = _hud_ctypes.c_int
+        _HUD_USER32.EnumWindows.argtypes = [_HUD_WNDENUMPROC, _hud_wintypes.LPARAM]
+        _HUD_USER32.EnumWindows.restype = _hud_wintypes.BOOL
+    except Exception:
+        _HUD_USER32 = None
+    try:
+        _HUD_DWMAPI = _hud_ctypes.WinDLL("dwmapi", use_last_error=False)
+        _HUD_DWMAPI.DwmGetWindowAttribute.argtypes = [
+            _hud_wintypes.HWND,
+            _hud_wintypes.DWORD,
+            _hud_ctypes.c_void_p,
+            _hud_wintypes.DWORD,
+        ]
+        _HUD_DWMAPI.DwmGetWindowAttribute.restype = _hud_ctypes.c_long
+        _HUD_DWMAPI.DwmSetWindowAttribute.argtypes = [
+            _hud_wintypes.HWND,
+            _hud_wintypes.DWORD,
+            _hud_ctypes.c_void_p,
+            _hud_wintypes.DWORD,
+        ]
+        _HUD_DWMAPI.DwmSetWindowAttribute.restype = _hud_ctypes.c_long
+    except Exception:
+        _HUD_DWMAPI = None
 else:
     _HUD_RECT = None
     _HUD_WNDENUMPROC = None
     _HUD_WINEVENTPROC = None
+    _HUD_USER32 = None
+    _HUD_DWMAPI = None
+
+
+def _get_hwnd_class_name(hwnd, user32=None):
+    """Return the Win32 window class name for hwnd, or '' on error."""
+    if os.name != "nt" or not hwnd:
+        return ""
+    u32 = user32 or _HUD_USER32
+    if u32 is None:
+        return ""
+    try:
+        buf = _hud_ctypes.create_unicode_buffer(128)
+        if u32.GetClassNameW(hwnd, buf, 128) > 0:
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def _is_alt_key_pressed(user32=None):
+    """Return True while either Alt key (VK_MENU) is currently pressed."""
+    if os.name != "nt":
+        return False
+    u32 = user32 or _HUD_USER32
+    if u32 is None:
+        return False
+    try:
+        return bool(u32.GetAsyncKeyState(0x12) & 0x8000)
+    except Exception:
+        return False
+
+
+def _disable_hwnd_dwm_transitions(hwnd, dwmapi=None):
+    """Disable Windows DWM fade/zoom transitions on hwnd so show/hide is instant."""
+    if os.name != "nt" or not hwnd:
+        return False
+    dwm = dwmapi or _HUD_DWMAPI
+    if dwm is None:
+        return False
+    try:
+        flag = _hud_ctypes.c_int(1)
+        return dwm.DwmSetWindowAttribute(hwnd, 3, _hud_ctypes.byref(flag), _hud_ctypes.sizeof(flag)) == 0
+    except Exception:
+        return False
+
+
+def _filter_hud_occluders(occluders, target_z, target_is_foreground=False):
+    """Return higher-Z occluder rects above target_z, ignoring fading Alt+Tab overlays once target is foreground."""
+    result = []
+    for item in occluders:
+        if len(item) == 3:
+            o_z, o_rect, o_cls = item
+        else:
+            o_z, o_rect = item
+            o_cls = ""
+        if o_z >= target_z:
+            continue
+        if target_is_foreground and o_cls in _ALT_TAB_SWITCHER_CLASSES:
+            continue
+        result.append(o_rect)
+    return result
 
 
 def _get_process_basename(pid):
@@ -2131,11 +2262,11 @@ def _compute_hud_anchor_offsets(win_rect, pill_x, pill_y, pill_w, pill_h):
 
 def _find_antigravity_hud_target(own_hwnd=0):
     """Locate the active visible Antigravity IDE window and higher-Z occluder rects (read-only Win32)."""
-    if os.name != "nt" or _HUD_WNDENUMPROC is None:
+    if os.name != "nt" or _HUD_WNDENUMPROC is None or _HUD_USER32 is None:
         return None
     try:
-        user32 = _hud_ctypes.windll.user32
-        dwmapi = getattr(_hud_ctypes.windll, "dwmapi", None)
+        user32 = _HUD_USER32
+        dwmapi = _HUD_DWMAPI
         fg_hwnd = int(user32.GetForegroundWindow() or 0)
         candidates = []
         occluders = []
@@ -2176,10 +2307,9 @@ def _find_antigravity_hud_target(own_hwnd=0):
                     return True
 
                 if (ex_style & 0x00000020) == 0 and w >= 40 and h >= 40:  # ignore WS_EX_TRANSPARENT
-                    cls_buf = _hud_ctypes.create_unicode_buffer(128)
-                    user32.GetClassNameW(hwnd, cls_buf, 128)
-                    if cls_buf.value not in _IGNORED_OCCLUDER_CLASSES:
-                        occluders.append((z_idx, rect))
+                    cls_name = _get_hwnd_class_name(hwnd, user32)
+                    if cls_name not in _IGNORED_OCCLUDER_CLASSES:
+                        occluders.append((z_idx, rect, cls_name))
             except Exception:
                 pass
             return True
@@ -2194,10 +2324,26 @@ def _find_antigravity_hud_target(own_hwnd=0):
                 chosen = cand
                 break
         target_z, target_hwnd, target_rect = chosen
+        target_is_fg = (target_hwnd == fg_hwnd)
+
+        switcher_active = False
+        if fg_hwnd and not target_is_fg:
+            fg_cls = _get_hwnd_class_name(fg_hwnd, user32)
+            if fg_cls in _ALWAYS_HIDE_SWITCHER_CLASSES:
+                switcher_active = True
+            elif fg_cls in _ALT_TAB_SWITCHER_CLASSES:
+                fg_rect = _get_win32_window_rect(user32, dwmapi, fg_hwnd)
+                if fg_rect is not None and (fg_rect[2] - fg_rect[0]) >= 40 and (fg_rect[3] - fg_rect[1]) >= 40:
+                    occluders.append((-1, fg_rect, fg_cls))
+                else:
+                    switcher_active = True
+
         return {
             "hwnd": target_hwnd,
             "rect": target_rect,
-            "occluders": [o_rect for o_z, o_rect in occluders if o_z < target_z],
+            "fg_hwnd": fg_hwnd,
+            "switcher_active": switcher_active,
+            "occluders": _filter_hud_occluders(occluders, target_z, target_is_foreground=target_is_fg),
         }
     except Exception:
         return None
@@ -2512,6 +2658,10 @@ def _run_daemon_inner():
             self._target_rect = None
             self._win_hooks = []
             self._win_event_cb = None
+            self._dwm_configured_hwnd = 0
+            self._alt_tab_active = False
+            self._alt_tab_since = 0.0
+            self._settle_gen = 0
 
             outer = QVBoxLayout(self)
             outer.setContentsMargins(9, 6, 7, 6)
@@ -2573,15 +2723,116 @@ def _run_daemon_inner():
             self.adjustSize()
 
             self._follow_timer = QTimer(self)
-            self._follow_timer.setInterval(2000)
+            self._follow_timer.setInterval(_HUD_FOLLOW_INTERVAL_MS)
             self._follow_timer.timeout.connect(self.sync_to_antigravity)
 
-        def _install_win_hooks(self):
-            """Attach out-of-context WinEvent hooks for zero-lag window move/resize/focus tracking."""
-            if os.name != "nt" or _HUD_WINEVENTPROC is None or self._win_hooks:
+            self._switchend_timer = QTimer(self)
+            self._switchend_timer.setSingleShot(True)
+            self._switchend_timer.timeout.connect(self._on_switch_end_timeout)
+            self._disable_dwm_transitions()
+
+        def _disable_dwm_transitions(self):
+            """Ensure Windows DWM fade animations are disabled for this HUD window."""
+            if os.name != "nt":
                 return
             try:
-                user32 = _hud_ctypes.windll.user32
+                hwnd = int(self.winId() or 0)
+                if hwnd and hwnd != self._dwm_configured_hwnd:
+                    _disable_hwnd_dwm_transitions(hwnd)
+                    self._dwm_configured_hwnd = hwnd
+            except Exception:
+                pass
+
+        def _instant_hide(self):
+            global _HUD_VISIBLE_FLAG
+            if self.isVisible():
+                self._disable_dwm_transitions()
+                self.hide()
+            _HUD_VISIBLE_FLAG = False
+
+        def _instant_show(self):
+            global _HUD_VISIBLE_FLAG
+            if not self.isVisible():
+                self._disable_dwm_transitions()
+                self.show()
+            _HUD_VISIBLE_FLAG = True
+
+        def _cancel_pending_syncs(self):
+            self._settle_gen += 1
+            self._alt_tab_active = False
+            self._alt_tab_since = 0.0
+            try:
+                self._switchend_timer.stop()
+            except Exception:
+                pass
+
+        def _schedule_settle_checks(self, delays=_HUD_SETTLE_DELAYS_MS):
+            """Schedule a short non-stacking burst of follow-up syncs so DWM switch/restore animations settle fast."""
+            self._settle_gen += 1
+            gen = self._settle_gen
+
+            def _run_settle():
+                if self._settle_gen != gen or self._drag_offset is not None or not self._follow_timer.isActive():
+                    return
+                self.sync_to_antigravity()
+
+            for delay_ms in delays:
+                QTimer.singleShot(int(delay_ms), _run_settle)
+
+        def _on_switch_end_timeout(self):
+            self._alt_tab_active = False
+            self._alt_tab_since = 0.0
+            if self._drag_offset is None and self._follow_timer.isActive():
+                self.sync_to_antigravity()
+                self._schedule_settle_checks()
+
+        def _is_alt_tab_in_progress(self):
+            if not self._alt_tab_active:
+                return False
+            age = time.monotonic() - self._alt_tab_since
+            if age >= _HUD_ALT_TAB_MAX_AGE_S or (age >= 0.35 and not _is_alt_key_pressed()):
+                self._alt_tab_active = False
+                self._alt_tab_since = 0.0
+                return False
+            return True
+
+        def _fast_hide_if_occluded_by(self, fg_hwnd):
+            """Single-HWND (<10us) fast hide when a non-Antigravity foreground window covers the pill."""
+            if not self.isVisible() or not fg_hwnd or fg_hwnd == self._target_hwnd or os.name != "nt" or _HUD_USER32 is None:
+                return False
+            try:
+                own_hwnd = int(self.winId() or 0)
+                if own_hwnd and fg_hwnd == own_hwnd:
+                    return False
+                user32 = _HUD_USER32
+                if not user32.IsWindowVisible(fg_hwnd) or user32.IsIconic(fg_hwnd):
+                    return False
+                ex_style = int(user32.GetWindowLongW(fg_hwnd, -20) or 0)
+                if ex_style & 0x000000A0:  # WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
+                    return False
+                pid = _hud_wintypes.DWORD()
+                user32.GetWindowThreadProcessId(fg_hwnd, _hud_ctypes.byref(pid))
+                if _get_process_basename(pid.value) == "antigravity.exe":
+                    return False
+                fg_rect = _get_win32_window_rect(user32, _HUD_DWMAPI, fg_hwnd)
+                if fg_rect is None:
+                    return False
+                pw = max(self.width(), 120)
+                ph = max(self.height(), 18)
+                pill_rect = (self.x(), self.y(), self.x() + pw, self.y() + ph)
+                if _is_rect_occluded(pill_rect, (fg_rect,)):
+                    self._instant_hide()
+                    return True
+            except Exception:
+                pass
+            return False
+
+        def _install_win_hooks(self):
+            """Attach out-of-context WinEvent hooks for zero-lag window move/resize/focus/Alt+Tab tracking."""
+            if os.name != "nt" or _HUD_WINEVENTPROC is None or _HUD_USER32 is None or self._win_hooks:
+                return
+            try:
+                user32 = _HUD_USER32
                 flags = 0x0000 | 0x0002  # WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
 
                 def _on_win_event(_hook, event, hwnd, id_object, id_child, _thread, _time):
@@ -2599,16 +2850,52 @@ def _run_daemon_inner():
                                 self._fast_reposition_to_target()
                             return
                         if event == 0x000B:  # EVENT_SYSTEM_MOVESIZEEND
-                            self._follow_timer.setInterval(2000)
+                            self._follow_timer.setInterval(_HUD_FOLLOW_INTERVAL_MS)
                             self.sync_to_antigravity()
                             return
-                        if event in (0x0003, 0x0016, 0x0017):  # FOREGROUND, MINIMIZESTART, MINIMIZEEND
+                        if event == 0x0014:  # EVENT_SYSTEM_SWITCHSTART (Alt+Tab opened)
+                            self._alt_tab_active = True
+                            self._alt_tab_since = time.monotonic()
+                            self._switchend_timer.stop()
+                            self._instant_hide()
+                            return
+                        if event == 0x0015:  # EVENT_SYSTEM_SWITCHEND (Alt+Tab released)
+                            self._switchend_timer.start(_HUD_SWITCHEND_DELAY_MS)
+                            return
+                        if event == 0x0003:  # EVENT_SYSTEM_FOREGROUND
+                            cls_name = _get_hwnd_class_name(ihwnd, user32) if ihwnd else ""
+                            if cls_name in _ALT_TAB_SWITCHER_CLASSES:
+                                self._alt_tab_active = True
+                                self._alt_tab_since = time.monotonic()
+                                self._switchend_timer.stop()
+                                self._instant_hide()
+                                return
+                            self._alt_tab_active = False
+                            self._alt_tab_since = 0.0
+                            self._switchend_timer.stop()
+                            if ihwnd and ihwnd != self._target_hwnd:
+                                self._fast_hide_if_occluded_by(ihwnd)
                             self.sync_to_antigravity()
+                            self._schedule_settle_checks()
+                            return
+                        if event in (0x0016, 0x0017):  # MINIMIZESTART, MINIMIZEEND
+                            if event == 0x0016 and ihwnd and ihwnd == self._target_hwnd:
+                                self._instant_hide()
+                            self.sync_to_antigravity()
+                            self._schedule_settle_checks()
+                            return
+                        if event in (0x8017, 0x8018):  # EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED
+                            if id_object != 0 or id_child != 0:
+                                return
+                            if event == 0x8017 and ihwnd and ihwnd == self._target_hwnd:
+                                self._instant_hide()
+                            self.sync_to_antigravity()
+                            self._schedule_settle_checks()
                     except Exception:
                         pass
 
                 self._win_event_cb = _HUD_WINEVENTPROC(_on_win_event)
-                for ev_min, ev_max in ((0x0003, 0x0017), (0x800B, 0x800B)):
+                for ev_min, ev_max in ((0x0003, 0x0017), (0x800B, 0x800B), (0x8017, 0x8018)):
                     hook = user32.SetWinEventHook(ev_min, ev_max, 0, self._win_event_cb, 0, 0, flags)
                     if hook:
                         self._win_hooks.append(hook)
@@ -2616,17 +2903,19 @@ def _run_daemon_inner():
                 pass
 
         def _uninstall_win_hooks(self):
+            self._cancel_pending_syncs()
             if os.name != "nt" or not self._win_hooks:
                 self._win_hooks = []
                 self._win_event_cb = None
                 return
             try:
-                user32 = _hud_ctypes.windll.user32
-                for hook in self._win_hooks:
-                    try:
-                        user32.UnhookWinEvent(hook)
-                    except Exception:
-                        pass
+                user32 = _HUD_USER32
+                if user32 is not None:
+                    for hook in self._win_hooks:
+                        try:
+                            user32.UnhookWinEvent(hook)
+                        except Exception:
+                            pass
             except Exception:
                 pass
             self._win_hooks = []
@@ -2634,18 +2923,18 @@ def _run_daemon_inner():
 
         def _fast_reposition_to_target(self):
             """Single-HWND move/resize fast path (<10us) called directly from WinEvent location hooks."""
-            if self._drag_offset is not None or not self._target_hwnd or os.name != "nt":
+            if self._drag_offset is not None or not self._target_hwnd or os.name != "nt" or _HUD_USER32 is None:
+                return
+            if self._is_alt_tab_in_progress():
                 return
             try:
-                user32 = _hud_ctypes.windll.user32
+                user32 = _HUD_USER32
                 if not user32.IsWindowVisible(self._target_hwnd) or user32.IsIconic(self._target_hwnd):
                     self.sync_to_antigravity()
                     return
-                dwmapi = getattr(_hud_ctypes.windll, "dwmapi", None)
-                win_rect = _get_win32_window_rect(user32, dwmapi, self._target_hwnd)
+                win_rect = _get_win32_window_rect(user32, _HUD_DWMAPI, self._target_hwnd)
                 if not _is_hud_target_large_enough(win_rect):
-                    if self.isVisible():
-                        self.hide()
+                    self._instant_hide()
                     return
                 self._target_rect = win_rect
                 pw = max(self.width(), 120)
@@ -2728,13 +3017,15 @@ def _run_daemon_inner():
                 self._uninstall_win_hooks()
                 self._target_hwnd = 0
                 self._target_rect = None
-                if self.isVisible():
-                    self.hide()
+                self._instant_hide()
                 return
             self._install_win_hooks()
             if not self._follow_timer.isActive():
                 self._follow_timer.start()
             if self._drag_offset is not None:
+                return
+            if self._is_alt_tab_in_progress():
+                self._instant_hide()
                 return
 
             own_hwnd = 0
@@ -2746,21 +3037,22 @@ def _run_daemon_inner():
             if target is None:
                 self._target_hwnd = 0
                 self._target_rect = None
-                if self._follow_timer.interval() != 3000:
-                    self._follow_timer.setInterval(3000)
-                if self.isVisible():
-                    self.hide()
+                if self._follow_timer.interval() != _HUD_IDLE_INTERVAL_MS:
+                    self._follow_timer.setInterval(_HUD_IDLE_INTERVAL_MS)
+                self._instant_hide()
                 return
 
-            if self._follow_timer.interval() == 3000:
-                self._follow_timer.setInterval(2000)
+            if self._follow_timer.interval() == _HUD_IDLE_INTERVAL_MS:
+                self._follow_timer.setInterval(_HUD_FOLLOW_INTERVAL_MS)
 
             self._target_hwnd = int(target.get("hwnd") or 0)
+            if target.get("switcher_active"):
+                self._instant_hide()
+                return
             win_rect = target["rect"]
             if not _is_hud_target_large_enough(win_rect):
                 self._target_rect = None
-                if self.isVisible():
-                    self.hide()
+                self._instant_hide()
                 return
             self._target_rect = win_rect
             pw = max(self.width(), 120)
@@ -2774,13 +3066,11 @@ def _run_daemon_inner():
                 offset_y=get_setting("hud_offset_y", -1),
             )
             if _is_rect_occluded((x, y, x + pw, y + ph), target.get("occluders") or ()):
-                if self.isVisible():
-                    self.hide()
+                self._instant_hide()
                 return
             if (self.x(), self.y()) != (x, y):
                 self.move(x, y)
-            if not self.isVisible():
-                self.show()
+            self._instant_show()
 
         @staticmethod
         def _short_handle(email):

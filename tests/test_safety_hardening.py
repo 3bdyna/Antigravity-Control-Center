@@ -461,6 +461,31 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
         self.assertFalse(app._is_rect_occluded(pill_rect, [(0, 0, 2560, 1400)]))
         self.assertTrue(app._is_rect_occluded(pill_rect, [(-1080, 1200, 0, 1571)]))
 
+    def test_hud_alt_tab_occluder_filtering_and_fast_timings(self):
+        occluders = [
+            (0, (0, 0, 2560, 1400), "XamlExplorerHostIslandWindow"),
+            (1, (0, 0, 2560, 1400), "MultitaskingViewFrame"),
+            (2, (100, 100, 500, 500), "Chrome_WidgetWin_1"),
+            (5, (0, 0, 2560, 1400), "Qt6121QWindowIcon"),
+        ]
+        # When Antigravity is NOT foreground (e.g. Alt+Tab active), switcher windows DO occlude
+        when_bg = app._filter_hud_occluders(occluders, target_z=3, target_is_foreground=False)
+        self.assertEqual(len(when_bg), 3)
+        self.assertIn((0, 0, 2560, 1400), when_bg)
+
+        # Once Antigravity IS foreground, fading Alt+Tab overlays must NOT delay HUD reappearing,
+        # while genuine higher-Z always-on-top windows (Chrome) still occlude.
+        when_fg = app._filter_hud_occluders(occluders, target_z=3, target_is_foreground=True)
+        self.assertEqual(when_fg, [(100, 100, 500, 500)])
+
+        # Guardrail: responsive timers & settle bursts remain fast
+        self.assertLessEqual(app._HUD_FOLLOW_INTERVAL_MS, 600)
+        self.assertLessEqual(app._HUD_SWITCHEND_DELAY_MS, 40)
+        self.assertTrue(all(0 < d <= 250 for d in app._HUD_SETTLE_DELAYS_MS))
+        if os.name == "nt":
+            self.assertIsNotNone(app._HUD_USER32)
+            self.assertIsNotNone(app._HUD_DWMAPI)
+
     def test_hud_anchor_and_offset_settings_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings_file = str(Path(tmp) / "settings.json")
