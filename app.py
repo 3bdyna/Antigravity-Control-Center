@@ -1984,9 +1984,10 @@ _ALWAYS_HIDE_SWITCHER_CLASSES = frozenset((
 ))
 _HUD_FOLLOW_INTERVAL_MS = 500
 _HUD_IDLE_INTERVAL_MS = 1200
-_HUD_SETTLE_DELAYS_MS = (30, 90, 180)
+_HUD_SETTLE_DELAYS_MS = (16, 55, 130, 260)
 _HUD_SWITCHEND_DELAY_MS = 25
 _HUD_ALT_TAB_MAX_AGE_S = 15.0
+_HUD_OTHER_DRAG_SYNC_COOLDOWN_S = 0.025
 if os.name == "nt":
     import ctypes as _hud_ctypes
     from ctypes import wintypes as _hud_wintypes
@@ -2040,6 +2041,10 @@ if os.name == "nt":
         _HUD_USER32.GetWindowThreadProcessId.restype = _hud_wintypes.DWORD
         _HUD_USER32.GetClassNameW.argtypes = [_hud_wintypes.HWND, _hud_wintypes.LPWSTR, _hud_ctypes.c_int]
         _HUD_USER32.GetClassNameW.restype = _hud_ctypes.c_int
+        _HUD_USER32.GetWindow.argtypes = [_hud_wintypes.HWND, _hud_wintypes.UINT]
+        _HUD_USER32.GetWindow.restype = _hud_wintypes.HWND
+        _HUD_USER32.GetAncestor.argtypes = [_hud_wintypes.HWND, _hud_wintypes.UINT]
+        _HUD_USER32.GetAncestor.restype = _hud_wintypes.HWND
         _HUD_USER32.EnumWindows.argtypes = [_HUD_WNDENUMPROC, _hud_wintypes.LPARAM]
         _HUD_USER32.EnumWindows.restype = _hud_wintypes.BOOL
     except Exception:
@@ -2113,21 +2118,76 @@ def _disable_hwnd_dwm_transitions(hwnd, dwmapi=None):
         return False
 
 
-def _filter_hud_occluders(occluders, target_z, target_is_foreground=False):
-    """Return higher-Z occluder rects above target_z, ignoring fading Alt+Tab overlays once target is foreground."""
+def _is_top_level_hwnd(hwnd, user32=None):
+    """Return True if hwnd is a root top-level Win32 window (ignores child controls)."""
+    if os.name != "nt" or not hwnd:
+        return False
+    u32 = user32 or _HUD_USER32
+    if u32 is None:
+        return False
+    try:
+        return int(u32.GetAncestor(hwnd, 2) or 0) == int(hwnd)  # GA_ROOT = 2
+    except Exception:
+        return False
+
+
+def _is_hwnd_above(hwnd, target_hwnd, user32=None, max_steps=128):
+    """Return True if hwnd appears higher in Win32 Z-order than target_hwnd."""
+    if os.name != "nt" or not hwnd or not target_hwnd or hwnd == target_hwnd:
+        return False
+    u32 = user32 or _HUD_USER32
+    if u32 is None:
+        return False
+    try:
+        if int(u32.GetForegroundWindow() or 0) == int(hwnd):
+            return True
+        cur = int(hwnd)
+        target = int(target_hwnd)
+        for _ in range(max_steps):
+            cur = int(u32.GetWindow(cur, 2) or 0)  # GW_HWNDNEXT = 2
+            if not cur:
+                return False
+            if cur == target:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _filter_hud_occluder_entries(occluders, target_z, target_is_foreground=False):
+    """Return [(rect, hwnd), ...] for higher-Z occluders above target_z, ignoring fading Alt+Tab overlays once foreground."""
     result = []
     for item in occluders:
-        if len(item) == 3:
+        if len(item) >= 4:
+            o_z, o_rect, o_cls, o_hwnd = item[0], item[1], item[2], item[3]
+        elif len(item) == 3:
             o_z, o_rect, o_cls = item
+            o_hwnd = 0
         else:
             o_z, o_rect = item
             o_cls = ""
+            o_hwnd = 0
         if o_z >= target_z:
             continue
         if target_is_foreground and o_cls in _ALT_TAB_SWITCHER_CLASSES:
             continue
-        result.append(o_rect)
+        result.append((o_rect, int(o_hwnd or 0)))
     return result
+
+
+def _filter_hud_occluders(occluders, target_z, target_is_foreground=False):
+    """Return higher-Z occluder rects above target_z, ignoring fading Alt+Tab overlays once target is foreground."""
+    return [rect for rect, _hwnd in _filter_hud_occluder_entries(occluders, target_z, target_is_foreground=target_is_foreground)]
+
+
+def _find_occluding_hwnd(pill_rect, occluder_entries):
+    """Return the first occluding HWND overlapping pill_rect (or 0 if hwnd unknown), or None if not occluded."""
+    pl, pt, pr, pb = pill_rect
+    for rect, o_hwnd in occluder_entries:
+        ol, ot, or_, ob = rect
+        if min(or_, pr) > max(ol, pl) and min(ob, pb) > max(ot, pt):
+            return int(o_hwnd or 0)
+    return None
 
 
 def _get_process_basename(pid):
@@ -2309,7 +2369,7 @@ def _find_antigravity_hud_target(own_hwnd=0):
                 if (ex_style & 0x00000020) == 0 and w >= 40 and h >= 40:  # ignore WS_EX_TRANSPARENT
                     cls_name = _get_hwnd_class_name(hwnd, user32)
                     if cls_name not in _IGNORED_OCCLUDER_CLASSES:
-                        occluders.append((z_idx, rect, cls_name))
+                        occluders.append((z_idx, rect, cls_name, ihwnd))
             except Exception:
                 pass
             return True
@@ -2334,16 +2394,18 @@ def _find_antigravity_hud_target(own_hwnd=0):
             elif fg_cls in _ALT_TAB_SWITCHER_CLASSES:
                 fg_rect = _get_win32_window_rect(user32, dwmapi, fg_hwnd)
                 if fg_rect is not None and (fg_rect[2] - fg_rect[0]) >= 40 and (fg_rect[3] - fg_rect[1]) >= 40:
-                    occluders.append((-1, fg_rect, fg_cls))
+                    occluders.append((-1, fg_rect, fg_cls, fg_hwnd))
                 else:
                     switcher_active = True
 
+        occluder_entries = _filter_hud_occluder_entries(occluders, target_z, target_is_foreground=target_is_fg)
         return {
             "hwnd": target_hwnd,
             "rect": target_rect,
             "fg_hwnd": fg_hwnd,
             "switcher_active": switcher_active,
-            "occluders": _filter_hud_occluders(occluders, target_z, target_is_foreground=target_is_fg),
+            "occluders": [o_rect for o_rect, _o_hwnd in occluder_entries],
+            "occluder_entries": occluder_entries,
         }
     except Exception:
         return None
@@ -2656,6 +2718,9 @@ def _run_daemon_inner():
             self._drag_offset = None
             self._target_hwnd = 0
             self._target_rect = None
+            self._last_pill_rect = None
+            self._occluding_hwnd = 0
+            self._last_other_loc_sync = 0.0
             self._win_hooks = []
             self._win_event_cb = None
             self._dwm_configured_hwnd = 0
@@ -2796,36 +2861,82 @@ def _run_daemon_inner():
                 return False
             return True
 
-        def _fast_hide_if_occluded_by(self, fg_hwnd):
-            """Single-HWND (<10us) fast hide when a non-Antigravity foreground window covers the pill."""
-            if not self.isVisible() or not fg_hwnd or fg_hwnd == self._target_hwnd or os.name != "nt" or _HUD_USER32 is None:
+        def _fast_hide_if_occluded_by(self, other_hwnd, check_above_target=False):
+            """Single-HWND (<15us) fast hide when another visible window above Antigravity covers the pill."""
+            if not self.isVisible() or not other_hwnd or other_hwnd == self._target_hwnd or os.name != "nt" or _HUD_USER32 is None:
                 return False
             try:
                 own_hwnd = int(self.winId() or 0)
-                if own_hwnd and fg_hwnd == own_hwnd:
+                if own_hwnd and other_hwnd == own_hwnd:
                     return False
                 user32 = _HUD_USER32
-                if not user32.IsWindowVisible(fg_hwnd) or user32.IsIconic(fg_hwnd):
+                if not user32.IsWindowVisible(other_hwnd) or user32.IsIconic(other_hwnd):
                     return False
-                ex_style = int(user32.GetWindowLongW(fg_hwnd, -20) or 0)
+                ex_style = int(user32.GetWindowLongW(other_hwnd, -20) or 0)
                 if ex_style & 0x000000A0:  # WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
                     return False
-                pid = _hud_wintypes.DWORD()
-                user32.GetWindowThreadProcessId(fg_hwnd, _hud_ctypes.byref(pid))
-                if _get_process_basename(pid.value) == "antigravity.exe":
-                    return False
-                fg_rect = _get_win32_window_rect(user32, _HUD_DWMAPI, fg_hwnd)
-                if fg_rect is None:
+                other_rect = _get_win32_window_rect(user32, _HUD_DWMAPI, other_hwnd)
+                if other_rect is None or (other_rect[2] - other_rect[0]) < 40 or (other_rect[3] - other_rect[1]) < 40:
                     return False
                 pw = max(self.width(), 120)
                 ph = max(self.height(), 18)
                 pill_rect = (self.x(), self.y(), self.x() + pw, self.y() + ph)
-                if _is_rect_occluded(pill_rect, (fg_rect,)):
-                    self._instant_hide()
-                    return True
+                if not _is_rect_occluded(pill_rect, (other_rect,)):
+                    return False
+                if _HUD_DWMAPI is not None:
+                    cloaked = _hud_ctypes.c_int(0)
+                    if _HUD_DWMAPI.DwmGetWindowAttribute(other_hwnd, 14, _hud_ctypes.byref(cloaked), _hud_ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                        return False
+                cls_name = _get_hwnd_class_name(other_hwnd, user32)
+                if cls_name in _IGNORED_OCCLUDER_CLASSES:
+                    return False
+                pid = _hud_wintypes.DWORD()
+                user32.GetWindowThreadProcessId(other_hwnd, _hud_ctypes.byref(pid))
+                if _get_process_basename(pid.value) == "antigravity.exe":
+                    return False
+                if check_above_target and self._target_hwnd and not _is_hwnd_above(other_hwnd, self._target_hwnd, user32):
+                    return False
+                self._last_pill_rect = pill_rect
+                self._occluding_hwnd = int(other_hwnd)
+                self._instant_hide()
+                return True
             except Exception:
                 pass
             return False
+
+        def _handle_other_window_location_change(self, other_hwnd):
+            """React frame-by-frame when another window drags, resizes, snaps, or maximizes over/off the pill."""
+            if self._drag_offset is not None or not other_hwnd or other_hwnd == self._target_hwnd or os.name != "nt" or _HUD_USER32 is None:
+                return
+            if self._is_alt_tab_in_progress():
+                return
+            user32 = _HUD_USER32
+            try:
+                own_hwnd = int(self.winId() or 0)
+                if own_hwnd and other_hwnd == own_hwnd:
+                    return
+                if not _is_top_level_hwnd(other_hwnd, user32):
+                    return
+                if self.isVisible():
+                    self._fast_hide_if_occluded_by(other_hwnd, check_above_target=True)
+                    return
+                if not self._target_hwnd:
+                    return
+                if self._occluding_hwnd and other_hwnd == self._occluding_hwnd and self._last_pill_rect is not None:
+                    rect = _get_win32_window_rect(user32, _HUD_DWMAPI, other_hwnd)
+                    if rect is not None and _is_rect_occluded(self._last_pill_rect, (rect,)):
+                        return
+                    self._occluding_hwnd = 0
+                    self._last_other_loc_sync = time.monotonic()
+                    self.sync_to_antigravity()
+                    return
+                now_mono = time.monotonic()
+                if (now_mono - self._last_other_loc_sync) >= _HUD_OTHER_DRAG_SYNC_COOLDOWN_S:
+                    if int(user32.GetForegroundWindow() or 0) == other_hwnd or _is_hwnd_above(other_hwnd, self._target_hwnd, user32):
+                        self._last_other_loc_sync = now_mono
+                        self.sync_to_antigravity()
+            except Exception:
+                pass
 
         def _install_win_hooks(self):
             """Attach out-of-context WinEvent hooks for zero-lag window move/resize/focus/Alt+Tab tracking."""
@@ -2839,15 +2950,46 @@ def _run_daemon_inner():
                     try:
                         ihwnd = int(hwnd or 0)
                         if event == 0x800B:  # EVENT_OBJECT_LOCATIONCHANGE
-                            if id_object != 0 or id_child != 0:
+                            if id_object != 0 or id_child != 0 or not ihwnd:
                                 return
-                            if ihwnd and ihwnd == self._target_hwnd:
+                            if ihwnd == self._target_hwnd:
                                 self._fast_reposition_to_target()
+                            else:
+                                self._handle_other_window_location_change(ihwnd)
+                            return
+                        if event == 0x8002:  # EVENT_OBJECT_SHOW (new/restored window or popup over pill)
+                            if id_object != 0 or id_child != 0 or not ihwnd:
+                                return
+                            if ihwnd == self._target_hwnd:
+                                self.sync_to_antigravity()
+                                self._schedule_settle_checks()
+                                return
+                            if _is_top_level_hwnd(ihwnd, user32):
+                                if self._fast_hide_if_occluded_by(ihwnd, check_above_target=True):
+                                    return
+                                if self.isVisible():
+                                    self._schedule_settle_checks((16, 60))
+                            return
+                        if event == 0x8003:  # EVENT_OBJECT_HIDE (covering window closed or hidden)
+                            if id_object != 0 or id_child != 0 or not ihwnd:
+                                return
+                            if ihwnd == self._target_hwnd:
+                                self._instant_hide()
+                                return
+                            if (self._occluding_hwnd and ihwnd == self._occluding_hwnd) or (
+                                not self.isVisible() and self._target_hwnd and _is_top_level_hwnd(ihwnd, user32)
+                            ):
+                                if ihwnd == self._occluding_hwnd:
+                                    self._occluding_hwnd = 0
+                                self.sync_to_antigravity()
+                                self._schedule_settle_checks((16, 60))
                             return
                         if event == 0x000A:  # EVENT_SYSTEM_MOVESIZESTART
                             if ihwnd and ihwnd == self._target_hwnd:
                                 self._follow_timer.setInterval(16)
                                 self._fast_reposition_to_target()
+                            elif ihwnd:
+                                self._fast_hide_if_occluded_by(ihwnd, check_above_target=True)
                             return
                         if event == 0x000B:  # EVENT_SYSTEM_MOVESIZEEND
                             self._follow_timer.setInterval(_HUD_FOLLOW_INTERVAL_MS)
@@ -2895,7 +3037,7 @@ def _run_daemon_inner():
                         pass
 
                 self._win_event_cb = _HUD_WINEVENTPROC(_on_win_event)
-                for ev_min, ev_max in ((0x0003, 0x0017), (0x800B, 0x800B), (0x8017, 0x8018)):
+                for ev_min, ev_max in ((0x0003, 0x0017), (0x8002, 0x8003), (0x800B, 0x800B), (0x8017, 0x8018)):
                     hook = user32.SetWinEventHook(ev_min, ev_max, 0, self._win_event_cb, 0, 0, flags)
                     if hook:
                         self._win_hooks.append(hook)
@@ -3065,9 +3207,14 @@ def _run_daemon_inner():
                 offset_x=get_setting("hud_offset_x", -1),
                 offset_y=get_setting("hud_offset_y", -1),
             )
-            if _is_rect_occluded((x, y, x + pw, y + ph), target.get("occluders") or ()):
+            pill_rect = (x, y, x + pw, y + ph)
+            self._last_pill_rect = pill_rect
+            occluding_hwnd = _find_occluding_hwnd(pill_rect, target.get("occluder_entries") or ())
+            if occluding_hwnd is not None or _is_rect_occluded(pill_rect, target.get("occluders") or ()):
+                self._occluding_hwnd = int(occluding_hwnd or 0)
                 self._instant_hide()
                 return
+            self._occluding_hwnd = 0
             if (self.x(), self.y()) != (x, y):
                 self.move(x, y)
             self._instant_show()

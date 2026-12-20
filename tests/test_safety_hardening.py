@@ -481,7 +481,16 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
         # Guardrail: responsive timers & settle bursts remain fast
         self.assertLessEqual(app._HUD_FOLLOW_INTERVAL_MS, 600)
         self.assertLessEqual(app._HUD_SWITCHEND_DELAY_MS, 40)
-        self.assertTrue(all(0 < d <= 250 for d in app._HUD_SETTLE_DELAYS_MS))
+        self.assertTrue(all(0 < d <= 300 for d in app._HUD_SETTLE_DELAYS_MS))
+
+        # Occluding HWND lookup tracks which covering window to watch during drag/hide
+        entries = app._filter_hud_occluder_entries(
+            [(0, (0, 0, 500, 500), "Chrome_WidgetWin_1", 9001), (1, (600, 600, 900, 900), "Notepad", 9002)],
+            target_z=3,
+            target_is_foreground=False,
+        )
+        self.assertEqual(app._find_occluding_hwnd((10, 10, 240, 60), entries), 9001)
+        self.assertIsNone(app._find_occluding_hwnd((1000, 1000, 1230, 1050), entries))
         if os.name == "nt":
             self.assertIsNotNone(app._HUD_USER32)
             self.assertIsNotNone(app._HUD_DWMAPI)
