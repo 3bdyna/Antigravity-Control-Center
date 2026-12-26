@@ -25,6 +25,12 @@ accounts/
 quotas_cache.json
 active_email.txt
 watcher_state.json
+settings.json
+account_meta.json
+switch_history.json
+agy_fast_file_cache.json
+*.pid
+.updating.lock
 .env
 .env.*
 *.key
@@ -33,7 +39,8 @@ watcher_state.json
 *passwords*
 deploy_config.json
 
-# OS / IDE
+# OS / IDE / tool caches
 .DS_Store
 Thumbs.db
 .vscode/
+.pytest_cache/
