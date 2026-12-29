@@ -47,6 +47,27 @@ def _global_excepthook(exctype, value, tb):
         pass
 sys.excepthook = _global_excepthook
 
+PORT = 28795
+DAEMON_MUTEX_NAME = "Local\\AntigravityControlCenterDaemon"
+
+# Fast-path launcher: when invoked with no daemon/UI flags and the daemon is already
+# running, wake the existing tray daemon over localhost BEFORE importing heavy modules.
+if __name__ == "__main__" and os.name == "nt" and not any(
+    arg in sys.argv[1:] for arg in ("--ui", "--daemon", "--minimized", "--tray", "--hidden")
+):
+    try:
+        import ctypes as _fast_ctypes
+        _k32 = _fast_ctypes.windll.kernel32
+        _h_mtx = _k32.OpenMutexW(0x00100000, False, DAEMON_MUTEX_NAME)
+        if _h_mtx:
+            _k32.CloseHandle(_h_mtx)
+            import urllib.request as _fast_urllib
+            with _fast_urllib.urlopen(f"http://127.0.0.1:{PORT}/api/open-ui", timeout=1.5) as _r:
+                if _r.status == 200:
+                    sys.exit(0)
+    except Exception:
+        pass
+
 # Local modules
 from switcher import (
     _QUOTA_LOCK,
@@ -168,7 +189,6 @@ def _opencode_go_usage(force_refresh=False, allow_network=True):
             "error": "opencode go usage unavailable",
         }
 
-PORT = 28795
 TRAY_MENU_UPDATE_CB = None
 HUD_UPDATE_CB = None
 SHOW_UI_CB = None
@@ -1650,7 +1670,6 @@ def run_server(server=None):
     except Exception as e:
         log_msg(f"Server listen error on port {PORT}: {e}")
 
-DAEMON_MUTEX_NAME = "Local\\AntigravityControlCenterDaemon"
 UI_MUTEX_NAME = "Local\\AntigravityControlCenterUI"
 _DAEMON_MUTEX_HANDLE = None
 _UI_MUTEX_HANDLE = None
@@ -2434,7 +2453,7 @@ def open_or_restore_ui():
 
         now = time.time()
         if _UI_PROC is not None and _UI_PROC.poll() is None:
-            if (now - _UI_LAST_LAUNCH) < 2.5:
+            if (now - _UI_LAST_LAUNCH) < 8.0:
                 return True
             try:
                 _UI_PROC.terminate()
@@ -3678,6 +3697,8 @@ def _run_ui_inner():
         def __init__(self, app_icon):
             super().__init__()
             self._revealed = False
+            self._hidden_to_tray = False
+            self._hide_freeze_timer = None
             self._active_downloads = []
             self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
             self.setAttribute(Qt.WA_TranslucentBackground, False)
@@ -3739,8 +3760,8 @@ def _run_ui_inner():
             except Exception:
                 pass
 
-            # Safety fallback so window always reveals even if loadFinished is delayed
-            QTimer.singleShot(250, self.reveal_window)
+            # Reveal immediately on the next event-loop tick (dark background prevents flash)
+            QTimer.singleShot(0, self.reveal_window)
 
         def _on_page_loaded(self, _ok):
             self.reveal_window()
@@ -3844,8 +3865,82 @@ def _run_ui_inner():
             download.finished.connect(_on_finished)
             download.accept()
 
+        def nativeEvent(self, event_type, message):
+            if event_type == b"windows_generic_MSG" and self._hidden_to_tray:
+                try:
+                    msg = wintypes.MSG.from_address(int(message))
+                    if msg.message == 0x0018 and msg.wParam:  # WM_SHOWWINDOW (shown via Win32)
+                        QTimer.singleShot(0, self._restore_from_tray)
+                except Exception:
+                    pass
+            return super().nativeEvent(event_type, message)
+
+        def _hide_to_tray(self):
+            if self._hidden_to_tray:
+                return
+            self._hidden_to_tray = True
+            try:
+                if self._hide_freeze_timer is not None:
+                    self._hide_freeze_timer.stop()
+                    self._hide_freeze_timer = None
+            except Exception:
+                pass
+            try:
+                self._mem_trim_timer.stop()
+            except Exception:
+                pass
+            try:
+                self.web_page.runJavaScript("window.__accOnHidden && window.__accOnHidden()")
+            except Exception:
+                pass
+            self.hide()
+
+            def _freeze_and_trim():
+                self._hide_freeze_timer = None
+                if not self._hidden_to_tray:
+                    return
+                try:
+                    if hasattr(QWebEnginePage, "LifecycleState"):
+                        self.web_page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+                except Exception:
+                    pass
+                _trim_process_tree_working_set()
+
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(_freeze_and_trim)
+            self._hide_freeze_timer = t
+            t.start(180)
+
+        def _restore_from_tray(self):
+            if not self._hidden_to_tray:
+                return
+            self._hidden_to_tray = False
+            try:
+                if self._hide_freeze_timer is not None:
+                    self._hide_freeze_timer.stop()
+                    self._hide_freeze_timer = None
+            except Exception:
+                pass
+            try:
+                if hasattr(QWebEnginePage, "LifecycleState"):
+                    self.web_page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
+            except Exception:
+                pass
+            self.show()
+            self.raise_()
+            self.activateWindow()
+            try:
+                self._mem_trim_timer.start()
+            except Exception:
+                pass
+            try:
+                self.web_page.runJavaScript("window.__accOnShown && window.__accOnShown()")
+            except Exception:
+                pass
+
         def on_close_to_tray(self):
-            self.close()
+            self._hide_to_tray()
 
         def on_quit_all(self):
             try:
@@ -3857,6 +3952,16 @@ def _run_ui_inner():
             self.close()
 
         def closeEvent(self, event):
+            try:
+                if self._hide_freeze_timer is not None:
+                    self._hide_freeze_timer.stop()
+                    self._hide_freeze_timer = None
+            except Exception:
+                pass
+            try:
+                self._mem_trim_timer.stop()
+            except Exception:
+                pass
             try:
                 self.browser.setUrl(QUrl("about:blank"))
                 self.browser.deleteLater()

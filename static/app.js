@@ -4377,6 +4377,9 @@ async function loadAnalytics() {
       fetchUpdateStatus();
       // Real-time Server-Sent Events stream (replaces constant 8s polling)
       let _sseFallbackTimer = null;
+      let _activeEs = null;
+      let _sseReconnectTimer = null;
+      let _accHidden = false;
       function setSseState(connected) {
         const dot = document.getElementById('sse-dot');
         const lbl = document.getElementById('sse-label');
@@ -4387,9 +4390,21 @@ async function loadAnalytics() {
         }
         if (lbl) lbl.innerText = connected ? 'Live Sync' : 'Reconnecting';
       }
+      function disconnectSSE() {
+        if (_sseReconnectTimer !== null) {
+          clearTimeout(_sseReconnectTimer);
+          _sseReconnectTimer = null;
+        }
+        if (_activeEs) {
+          try { _activeEs.close(); } catch (e) {}
+          _activeEs = null;
+        }
+      }
       function connectSSE() {
+        if (_accHidden || _activeEs) return;
         try {
           const es = new EventSource('/api/events');
+          _activeEs = es;
           es.onopen = () => setSseState(true);
           // 250 ms trailing debounce: background transcript/DB writes can emit bursts of
           // status/opencode events; collapse them into a single fetch + DOM refresh.
@@ -4397,18 +4412,18 @@ async function loadAnalytics() {
             if (_sseStatusTimer !== null) clearTimeout(_sseStatusTimer);
             _sseStatusTimer = setTimeout(() => {
               _sseStatusTimer = null;
-              if (!document.hidden) fetchStatus(false);
+              if (!_accHidden && !document.hidden) fetchStatus(false);
             }, 250);
           });
           es.addEventListener('update', () => {
-            fetchUpdateStatus();
+            if (!_accHidden) fetchUpdateStatus();
           });
           es.addEventListener('opencode', () => {
-            if (document.hidden) return;
+            if (_accHidden || document.hidden) return;
             if (_sseOpenCodeRefreshTimer !== null) clearTimeout(_sseOpenCodeRefreshTimer);
             _sseOpenCodeRefreshTimer = setTimeout(() => {
               _sseOpenCodeRefreshTimer = null;
-              if (document.hidden) return;
+              if (_accHidden || document.hidden) return;
               if (currentTab === 'analytics') loadAnalytics();
               else if (currentTab === 'sessions') loadFleetSessions();
               else if (currentTab === 'accounts') fetchStatus(false);
@@ -4416,16 +4431,47 @@ async function loadAnalytics() {
           });
           es.onerror = () => {
             setSseState(false);
-            es.close();
-            setTimeout(connectSSE, 5000);
+            try { es.close(); } catch (e) {}
+            if (_activeEs === es) _activeEs = null;
+            if (_accHidden) return;
+            if (_sseReconnectTimer !== null) clearTimeout(_sseReconnectTimer);
+            _sseReconnectTimer = setTimeout(() => {
+              _sseReconnectTimer = null;
+              connectSSE();
+            }, 5000);
           };
         } catch (e) {}
       }
+      function startFallbackTimer() {
+        if (_sseFallbackTimer !== null) return;
+        _sseFallbackTimer = setInterval(() => {
+          if (!_accHidden && !document.hidden) fetchStatus(false);
+        }, 60000);
+      }
+      function stopFallbackTimer() {
+        if (_sseFallbackTimer !== null) {
+          clearInterval(_sseFallbackTimer);
+          _sseFallbackTimer = null;
+        }
+      }
+      window.__accOnHidden = () => {
+        _accHidden = true;
+        if (_sseStatusTimer !== null) { clearTimeout(_sseStatusTimer); _sseStatusTimer = null; }
+        if (_sseOpenCodeRefreshTimer !== null) { clearTimeout(_sseOpenCodeRefreshTimer); _sseOpenCodeRefreshTimer = null; }
+        stopFallbackTimer();
+        disconnectSSE();
+      };
+      window.__accOnShown = () => {
+        _accHidden = false;
+        fetchStatus(false);
+        if (currentTab === 'analytics') loadAnalytics();
+        else if (currentTab === 'sessions') loadFleetSessions();
+        connectSSE();
+        startFallbackTimer();
+      };
       connectSSE();
-      _sseFallbackTimer = setInterval(() => {
-        if (!document.hidden) fetchStatus(false);
-      }, 60000);
+      startFallbackTimer();
       document.addEventListener('visibilitychange', () => {
-        if (!document.hidden) fetchStatus(false);
+        if (!_accHidden && !document.hidden) fetchStatus(false);
       });
     });

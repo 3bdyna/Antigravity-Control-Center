@@ -208,6 +208,20 @@ class PerformanceOptimizationsTest(unittest.TestCase):
         self.assertIn("PyQt5.QtQuick3D", spec_text)
         self.assertNotIn("PyQt5.QtPrintSupport", spec_text)
 
+    def test_warm_hide_to_tray_and_fast_launcher_guardrails(self):
+        root = Path(__file__).resolve().parent.parent
+        app_text = (root / "app.py").read_text(encoding="utf-8")
+        js_text = (root / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("def _hide_to_tray(self):", app_text)
+        self.assertIn("def _restore_from_tray(self):", app_text)
+        self.assertIn("WM_SHOWWINDOW", app_text)
+        self.assertIn("LifecycleState.Frozen", app_text)
+        self.assertIn("LifecycleState.Active", app_text)
+        self.assertIn("release_ui_mutex()", app_text)
+        self.assertIn("if __name__ == \"__main__\" and os.name == \"nt\"", app_text)
+        self.assertIn("window.__accOnHidden", js_text)
+        self.assertIn("window.__accOnShown", js_text)
+
 
 if __name__ == "__main__":
     unittest.main()
