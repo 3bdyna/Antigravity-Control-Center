@@ -1,11 +1,11 @@
 # Antigravity Control Center — Project Knowledge & Agent Guidelines
 
 ## Overview
-Windows desktop Control Center (PyQt5 + PyQtWebEngine UI + local HTTP/SSE server on `127.0.0.1:28795`) for local Antigravity account profiles, first-page 3-tier quota safety modes, opt-in quota monitoring, Antigravity + OpenCode Go / DeepSeek token & session analytics, and a standalone Chromium-free `FloatingHudPill` mini-HUD. Current `APP_VERSION` is `1.4.20`. Never patches the Antigravity IDE (`app.asar`) and never drives it over CDP.
+Windows desktop Control Center (PyQt5 + PyQtWebEngine UI + local HTTP/SSE server on `127.0.0.1:28795`) for local Antigravity account profiles, first-page 3-tier quota safety modes, opt-in quota monitoring, Antigravity + OpenCode Go / DeepSeek token & session analytics, and a standalone Chromium-free `FloatingHudPill` mini-HUD. Current `APP_VERSION` is `1.4.21`. Never patches the Antigravity IDE (`app.asar`) and never drives it over CDP.
 
 ## Repository Structure
 - `main.py` — Entry launcher (`from app import main`).
-- `version.py` — Single source of truth for `APP_VERSION` (1.4.20), `GITHUB_REPO`, `is_frozen()`, `user_data_dir()`, `updates_dir()`, `cleanup_old_installers()`.
+- `version.py` — Single source of truth for `APP_VERSION` (1.4.21), `GITHUB_REPO`, `is_frozen()`, `user_data_dir()`, `updates_dir()`, `cleanup_old_installers()`.
 - `updater.py` — Stdlib-only GitHub Releases self-updater: HTTPS + `TRUSTED_DOWNLOAD_HOSTS` on every redirect hop, `hmac.compare_digest` SHA-256 verification, atomic `.part` staging, `.updating.lock` coordination, installer launches restricted to `updates_dir()`.
 - `app.py` — Tray daemon + local HTTP/SSE server (`PORT = 28795`, origin-checked APIs), WebEngine UI, native `FloatingHudPill`, settings, quota poll scheduler, in-app updates, mutexes (`Local\AntigravityControlCenterDaemon`, `Local\AntigravityControlCenterUI`).
   - Settings (`settings.json`): `quota_polling_mode` (`off` / `manual_active` / `active_auto_5m`, default `manual_active`), `enable_floating_hud`, `hud_x`, `hud_y`, `hud_anchor` (`top-left` / `top-right` / `bottom-left` / `bottom-right`), `hud_offset_x`, `hud_offset_y`, `enable_opencode_tracking`; typed validation in `_coerce_setting`.
