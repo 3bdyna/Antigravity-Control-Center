@@ -222,6 +222,54 @@ class PerformanceOptimizationsTest(unittest.TestCase):
         self.assertIn("window.__accOnHidden", js_text)
         self.assertIn("window.__accOnShown", js_text)
 
+    def test_ag_speed_respects_time_range_and_filters_synthetic_235_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "tokens_history.db")
+            with mock.patch.object(token_tracker, "SWITCHER_DIR", tmp), \
+                 mock.patch.object(token_tracker, "DB_PATH", db_path):
+                token_tracker.evict_caches()
+                token_tracker.init_db()
+                conn = token_tracker.get_db_connection()
+                now_iso = token_tracker.datetime.now(token_tracker.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                today = now_iso[:10]
+                month = now_iso[:7]
+                year = now_iso[:4]
+                with conn:
+                    # Today: real 100 tok / 2.0s = 50 tok/s
+                    conn.execute(
+                        """INSERT INTO token_events
+                        (session_id, step_index, created_at, day, month, year, hour, account, model,
+                         input_tokens, output_tokens, cache_read_tokens, total_tokens, duration_sec)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        ("s1", 1, now_iso, today, month, year, 12, "a@test.com", "Gemini", 10, 100, 0, 110, 2.0),
+                    )
+                    # Today: legacy fabricated 235 tok/s placeholder (470 / 2.0 = 235.0) -> must be excluded
+                    conn.execute(
+                        """INSERT INTO token_events
+                        (session_id, step_index, created_at, day, month, year, hour, account, model,
+                         input_tokens, output_tokens, cache_read_tokens, total_tokens, duration_sec)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        ("s1", 2, now_iso, today, month, year, 12, "a@test.com", "Gemini", 10, 470, 0, 480, 2.0),
+                    )
+                    # Older turn (this year, not today): real 600 tok / 3.0s = 200 tok/s
+                    old_day = f"{year}-01-02" if today != f"{year}-01-02" else f"{year}-01-03"
+                    conn.execute(
+                        """INSERT INTO token_events
+                        (session_id, step_index, created_at, day, month, year, hour, account, model,
+                         input_tokens, output_tokens, cache_read_tokens, total_tokens, duration_sec)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        ("s2", 1, f"{old_day}T12:00:00Z", old_day, f"{year}-01", year, 12, "a@test.com", "Gemini", 10, 600, 0, 610, 3.0),
+                    )
+                conn.close()
+                token_tracker.evict_caches()
+                today_sp = token_tracker.get_token_summary(time_range="today", account="a@test.com")["ag_speed"]
+                year_sp = token_tracker.get_token_summary(time_range="year", account="a@test.com")["ag_speed"]
+                self.assertEqual(today_sp["samples"], 1)
+                self.assertAlmostEqual(today_sp["decode_tok_s"], 50.0, places=1)
+                self.assertEqual(year_sp["samples"], 2)
+                self.assertAlmostEqual(year_sp["decode_tok_s"], 140.0, places=1)
+                token_tracker.evict_caches()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2373,18 +2373,36 @@ async function loadAnalytics() {
       const tpm = burn.tokens_per_min || 0;
       const burnTps = burn.tokens_per_sec !== undefined ? burn.tokens_per_sec : Number((tpm / 60.0).toFixed(1));
       const hourly = burn.tokens_last_hour !== undefined ? burn.tokens_last_hour : Math.round(tpm * 60);
-      const agTps = offload.ag_tok_s !== undefined ? Number(offload.ag_tok_s) : burnTps;
+      const agSpeed = (data.ag_speed && typeof data.ag_speed === 'object') ? data.ag_speed : null;
+      const agTps = agSpeed
+        ? Number(agSpeed.decode_tok_s || 0)
+        : (offload.ag_tok_s !== undefined ? Number(offload.ag_tok_s) : burnTps);
       const ocTps = offload.oc_tok_s !== undefined ? Number(offload.oc_tok_s) : (speed.decode_tok_s !== undefined ? Number(speed.decode_tok_s) : 0);
       const peakTps = speed.peak_tok_s !== undefined ? Number(speed.peak_tok_s) : ocTps;
 
-      const heroTps = src === 'opencode' ? ocTps : (src === 'combined' ? agTps : burnTps);
+      const heroTps = src === 'opencode' ? ocTps : agTps;
       const statTps = document.getElementById('stat-tokens-per-sec');
-      if (statTps) statTps.innerText = `${_fmtRate(heroTps)} tok/s`;
+      if (statTps) {
+        if (src !== 'opencode' && agSpeed && Number(agSpeed.samples || 0) === 0) {
+          statTps.innerText = '-- tok/s';
+          statTps.title = 'No timed Antigravity turns in this range (legacy synthetic estimates excluded).';
+        } else {
+          statTps.innerText = `${_fmtRate(heroTps)} tok/s`;
+          if (src !== 'opencode' && agSpeed) {
+            statTps.title = `Inter-step estimate across ${fmt(agSpeed.samples)} timed turns · median ${_fmtRate(agSpeed.median_tok_s)} tok/s (Antigravity logs step-start timestamps only; excludes legacy 235/s placeholders and >600 tok/s 1s bursts).`;
+          } else {
+            statTps.title = '';
+          }
+        }
+      }
       const statTpm = document.getElementById('stat-tokens-per-min');
       if (statTpm) {
         if (src === 'opencode') {
           statTpm.innerText = `Peak ${_fmtRate(peakTps)} tok/s`;
           statTpm.title = `Peak ${_fmtRate(peakTps)} tok/s · median ${_fmtRate(speed.median_tok_s)} tok/s`;
+        } else if (agSpeed && Number(agSpeed.samples || 0) > 0) {
+          statTpm.innerText = `${fmt(agSpeed.samples)} timed · med ${_fmtRate(agSpeed.median_tok_s)}/s`;
+          statTpm.title = `${fmt(tpm)} tok/min last hour · ${fmt(hourly)} tok/h · ${fmt(agSpeed.samples)} real inter-step turns in selected range`;
         } else {
           statTpm.innerText = `${fmtCompact(Math.round(tpm))} tok/min`;
           statTpm.title = `${fmt(tpm)} tok/min · ${fmt(hourly)} tok/h`;

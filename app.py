@@ -3613,11 +3613,15 @@ def _run_ui_inner():
         sys.exit(0)
 
     flags = [
+        "--in-process-gpu",
         "--disable-gpu",
         "--disable-gpu-compositing",
         "--disable-software-rasterizer",
+        "--disable-accelerated-2d-canvas",
+        "--disable-webgl",
         "--disable-dev-shm-usage",
         "--renderer-process-limit=1",
+        "--disable-site-isolation-trials",
         "--disable-logging",
         "--disable-speech-api",
         "--disable-sync",
@@ -3625,10 +3629,14 @@ def _run_ui_inner():
         "--disable-component-update",
         "--disable-background-networking",
         "--disable-default-apps",
+        "--disable-notifications",
+        "--disable-gpu-memory-buffer-video-frames",
+        "--disk-cache-size=1",
+        "--media-cache-size=1",
         "--no-first-run",
         "--no-sandbox",
-        "--disable-features=AudioServiceOutOfProcess,TranslateUI,SpellCheck,MediaRouter,OptimizationHints",
-        "--js-flags=--max-old-space-size=48",
+        "--disable-features=AudioServiceOutOfProcess,TranslateUI,SpellCheck,MediaRouter,OptimizationHints,BackForwardCache,InterestFeedContentSuggestions",
+        "--js-flags=--max-old-space-size=32 --optimize-for-size",
     ]
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(flags)
 
@@ -3730,14 +3738,28 @@ def _run_ui_inner():
             profile.setCachePath(cache_dir)
             profile.setPersistentStoragePath(cache_dir)
             profile.setHttpCacheType(QWebEngineProfile.MemoryHttpCache)
-            profile.setHttpCacheMaximumSize(2 * 1024 * 1024)
+            profile.setHttpCacheMaximumSize(1 * 1024 * 1024)
             profile.downloadRequested.connect(self.on_download_requested)
 
             self.browser = QWebEngineView()
             self.web_page = ControlCenterWebPage(profile, self.browser)
             self.browser.setPage(self.web_page)
             self.web_page.setBackgroundColor(QColor("#111110"))
-            self.browser.settings().setAttribute(QWebEngineSettings.JavascriptCanAccessClipboard, True)
+            ws = self.browser.settings()
+            ws.setAttribute(QWebEngineSettings.JavascriptCanAccessClipboard, True)
+            for _attr in (
+                "PluginsEnabled",
+                "WebGLEnabled",
+                "Accelerated2dCanvasEnabled",
+                "AutoLoadIconsForPage",
+                "DnsPrefetchEnabled",
+                "FullScreenSupportEnabled",
+                "TouchIconsEnabled",
+                "ScrollAnimatorEnabled",
+                "LocalContentCanAccessRemoteUrls",
+            ):
+                if hasattr(QWebEngineSettings, _attr):
+                    ws.setAttribute(getattr(QWebEngineSettings, _attr), False)
 
             self.interceptor = WindowControlInterceptor(self)
             profile.setUrlRequestInterceptor(self.interceptor)
@@ -3902,6 +3924,14 @@ def _run_ui_inner():
                 try:
                     if hasattr(QWebEnginePage, "LifecycleState"):
                         self.web_page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+                except Exception:
+                    pass
+                try:
+                    self.web_page.profile().clearHttpCache()
+                except Exception:
+                    pass
+                try:
+                    gc.collect()
                 except Exception:
                     pass
                 _trim_process_tree_working_set()

@@ -2665,6 +2665,8 @@ def merge_combined_summary(ag_summary, oc_summary):
     split_denom = ag_tokens_for_split + oc_tokens_for_split
     ag_share = round((ag_tokens_for_split / split_denom) * 100.0, 2) if split_denom else 0.0
     oc_share = round(100.0 - ag_share, 2) if split_denom else 0.0
+    ag_speed = ag_summary.get("ag_speed") if isinstance(ag_summary.get("ag_speed"), dict) else None
+    ag_tok_s_val = _as_float(ag_speed.get("decode_tok_s"), 0.0) if ag_speed else _as_float(ag_burn.get("gen_speed_tok_s"), 0.0)
     offload_split = {
         "ag_tokens": ag_tokens_for_split,
         "oc_tokens": oc_tokens_for_split,
@@ -2676,7 +2678,7 @@ def merge_combined_summary(ag_summary, oc_summary):
         "oc_sessions": oc_sessions,
         "ag_cache_rate": ag_cache_rate,
         "oc_cache_rate": _as_float(oc_totals.get("cache_hit_rate"), 0.0),
-        "ag_tok_s": _as_float(ag_burn.get("gen_speed_tok_s"), 0.0),
+        "ag_tok_s": ag_tok_s_val,
         "oc_tok_s": _as_float(oc_speed.get("decode_tok_s"), 0.0),
         "oc_ttft_p50_sec": _as_float(oc_speed.get("ttft_p50_sec"), 0.0),
         "oc_reasoning_tokens": oc_reasoning,
@@ -2697,6 +2699,7 @@ def merge_combined_summary(ag_summary, oc_summary):
         "totals": totals,
         "opencode_totals": oc_totals,
         "burn_rate": burn_rate,
+        "ag_speed": ag_speed,
         "speed": oc_speed,
         "reliability": oc_summary.get("reliability") or {},
         "tools": oc_summary.get("tools") or {},

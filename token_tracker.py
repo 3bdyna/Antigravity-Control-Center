@@ -250,12 +250,22 @@ def is_ai_generating(threshold_seconds=15.0):
         pass
     return False
 
-def parse_transcript_file(file_path, last_offset=0, active_account="default", initial_model="Gemini 3.8 Flash"):
+def parse_transcript_file(
+    file_path,
+    last_offset=0,
+    active_account="default",
+    initial_model="Gemini 3.8 Flash",
+    initial_prev_ts=None,
+    return_prev_ts=False,
+):
     """
     Parses new lines from a transcript file starting at last_offset.
-    Returns (new_events, new_offset, current_model).
+    Returns (new_events, new_offset, current_model) or
+    (new_events, new_offset, current_model, last_ts_iso) when return_prev_ts=True.
     """
     if not os.path.exists(file_path):
+        if return_prev_ts:
+            return [], last_offset, initial_model, (initial_prev_ts if isinstance(initial_prev_ts, str) else "")
         return [], last_offset, initial_model
 
     events = []
@@ -271,10 +281,18 @@ def parse_transcript_file(file_path, last_offset=0, active_account="default", in
         pass
 
     current_model = initial_model or "Gemini 3.8 Flash"
+    init_prev_dt = None
+    if isinstance(initial_prev_ts, datetime):
+        init_prev_dt = initial_prev_ts
+    elif isinstance(initial_prev_ts, str) and initial_prev_ts.strip():
+        try:
+            init_prev_dt = datetime.fromisoformat(initial_prev_ts.strip().replace("Z", "+00:00"))
+        except Exception:
+            init_prev_dt = None
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             f.seek(last_offset)
-            prev_ts = None
+            prev_ts = init_prev_dt
             while True:
                 line = f.readline()
                 if not line:
@@ -324,17 +342,13 @@ def parse_transcript_file(file_path, last_offset=0, active_account="default", in
                             except Exception:
                                 dt = datetime.now(timezone.utc)
 
-                            # Calculate duration for output generation
+                            # Record only real inter-step timestamp deltas (0 < diff <= 60s).
+                            # Never fabricate duration_sec from a hardcoded tok/s constant.
                             duration_sec = 0.0
-                            if outp > 0:
-                                if prev_ts:
-                                    diff = (dt - prev_ts).total_seconds()
-                                    if 0 <= diff <= 60:
-                                        duration_sec = diff if diff > 0 else max(0.5, round(outp / 235.0, 2))
-                                    else:
-                                        duration_sec = max(0.5, round(outp / 235.0, 2))
-                                else:
-                                    duration_sec = max(0.5, round(outp / 235.0, 2))
+                            if outp > 0 and prev_ts:
+                                diff = (dt - prev_ts).total_seconds()
+                                if 0 < diff <= 60:
+                                    duration_sec = round(diff, 2)
 
                             # Priority: step model -> dynamically detected model -> fallback
                             model = data.get("model") or current_model
@@ -399,15 +413,20 @@ def parse_transcript_file(file_path, last_offset=0, active_account="default", in
                                     "output_tokens": outp,
                                     "cache_read_tokens": 0,
                                     "total_tokens": tot,
-                                    "duration_sec": max(0.5, round(outp / 235.0, 2)) if outp > 0 else 0.0
+                                    "duration_sec": 0.0
                                 })
                     except Exception:
                         pass
                 if line_ts:
                     prev_ts = line_ts
             new_offset = f.tell()
+            last_ts_iso = prev_ts.isoformat() if prev_ts else (initial_prev_ts if isinstance(initial_prev_ts, str) else "")
+            if return_prev_ts:
+                return events, new_offset, current_model, last_ts_iso
             return events, new_offset, current_model
     except Exception:
+        if return_prev_ts:
+            return [], last_offset, current_model, (initial_prev_ts if isinstance(initial_prev_ts, str) else "")
         return [], last_offset, current_model
 
 def parse_legacy_chat_file(file_path, active_account="default"):
@@ -589,17 +608,24 @@ def backfill_and_sync():
         if isinstance(entry, dict):
             last_offset = int(entry.get("offset", 0))
             last_model = entry.get("model", "Gemini 3.8 Flash")
+            last_ts = entry.get("last_ts", "")
         else:
             last_offset = int(entry or 0)
             last_model = "Gemini 3.8 Flash"
+            last_ts = ""
         try:
             if file_size > last_offset:
-                evs, new_offset, new_model = parse_transcript_file(
-                    norm_path, last_offset, active_acc, initial_model=last_model
+                evs, new_offset, new_model, new_last_ts = parse_transcript_file(
+                    norm_path,
+                    last_offset,
+                    active_acc,
+                    initial_model=last_model,
+                    initial_prev_ts=last_ts,
+                    return_prev_ts=True,
                 )
                 if evs:
                     all_events.extend(evs)
-                state[norm_path] = {"offset": new_offset, "model": new_model}
+                state[norm_path] = {"offset": new_offset, "model": new_model, "last_ts": new_last_ts}
                 state_changed = True
         except Exception:
             pass
@@ -727,11 +753,60 @@ def _build_time_filter(time_range, account):
     return where_sql, params
 
 
+# Exclude legacy fabricated rows (max(0.5, round(output_tokens / 235.0, 2))) and
+# impossible 1-second integer timestamp bursts (> 600 tok/s) from Antigravity speed metrics.
+_REAL_SPEED_FILTER_SQL = (
+    "output_tokens > 10 AND duration_sec > 0 AND duration_sec <= 60 "
+    "AND ABS(duration_sec - MAX(0.5, ROUND(output_tokens / 235.0, 2))) >= 0.02 "
+    "AND (output_tokens * 1.0 / duration_sec) <= 600.0"
+)
+
+
+def _compute_ag_speed_for_filter(cur, where_sql, params):
+    """Compute honest inter-step Antigravity speed scoped to the active time_range/account filter."""
+    if where_sql:
+        clause = f"{where_sql} AND {_REAL_SPEED_FILTER_SQL}"
+    else:
+        clause = f"WHERE {_REAL_SPEED_FILTER_SQL}"
+    cur.execute(
+        f"""
+        SELECT output_tokens, duration_sec
+        FROM token_events
+        {clause}
+        ORDER BY created_at DESC
+        LIMIT 2000
+        """,
+        params,
+    )
+    rows = cur.fetchall()
+    if not rows:
+        return {
+            "decode_tok_s": 0.0,
+            "median_tok_s": 0.0,
+            "samples": 0,
+            "is_inter_step_estimate": True,
+        }
+    rates = sorted(r["output_tokens"] / r["duration_sec"] for r in rows if r["duration_sec"] > 0)
+    total_out = sum(r["output_tokens"] for r in rows)
+    total_dur = sum(r["duration_sec"] for r in rows)
+    mid = len(rates) // 2
+    if len(rates) % 2 == 1:
+        median_tok_s = rates[mid]
+    else:
+        median_tok_s = (rates[mid - 1] + rates[mid]) / 2.0
+    return {
+        "decode_tok_s": round(total_out / total_dur, 1) if total_dur > 0 else 0.0,
+        "median_tok_s": round(median_tok_s, 1),
+        "samples": len(rows),
+        "is_inter_step_estimate": True,
+    }
+
+
 def _compute_burn_rate(cur, account=None):
     """
     Burn rate + smart generation speed using only two indexed queries:
       1. last-hour totals filtered by an ISO cutoff on created_at (idx_created_at)
-      2. last 20 non-trivial turns in created_at DESC index order (no sort pass)
+      2. last 20 real non-synthetic turns in created_at DESC index order
     """
     burn_clauses = ["created_at >= ?"]
     burn_params = [_iso_utc_cutoff(hours=1)]
@@ -756,8 +831,7 @@ def _compute_burn_rate(cur, account=None):
 
     tokens_per_min = round(last_hr / 60.0, 1)
 
-    # Smart tok/s: use actual generation duration from last 20 non-trivial turns
-    # regardless of how long ago they happened — shows real speed, not 0 during idle.
+    # Smart tok/s: use real (non-synthetic, non-burst) inter-step deltas from last 20 turns
     smart_params = []
     smart_acct_clause = ""
     if account and account != "all":
@@ -767,7 +841,7 @@ def _compute_burn_rate(cur, account=None):
     smart_speed_query = f"""
         SELECT output_tokens, duration_sec
         FROM token_events
-        WHERE output_tokens > 10 AND duration_sec > 0 {smart_acct_clause}
+        WHERE {_REAL_SPEED_FILTER_SQL} {smart_acct_clause}
         ORDER BY created_at DESC
         LIMIT 20
     """
@@ -775,12 +849,9 @@ def _compute_burn_rate(cur, account=None):
     recent_turns = cur.fetchall()
 
     if recent_turns:
-        # Weighted average: sum(output) / sum(duration) across recent turns
         total_out = sum(r["output_tokens"] for r in recent_turns)
         total_dur = sum(r["duration_sec"] for r in recent_turns)
         gen_speed_tok_s = round(total_out / total_dur, 1) if total_dur > 0 else 0.0
-    elif gen_sec_last_hr > 0:
-        gen_speed_tok_s = round(out_last_hr / gen_sec_last_hr, 1)
     else:
         gen_speed_tok_s = 0.0
 
@@ -932,6 +1003,7 @@ def _build_token_summary(time_range, account=None):
 
     # Burn rate & generation speed — smart session-aware calculation (2 indexed queries)
     burn_rate = _compute_burn_rate(cur, account)
+    ag_speed = _compute_ag_speed_for_filter(cur, where_sql, params)
     last_hr = burn_rate["tokens_last_hour"]
 
     # Feature 3: Cache Hit Rate & Session Context Calculations
@@ -960,6 +1032,7 @@ def _build_token_summary(time_range, account=None):
         "by_model": by_model,
         "recent_events": recent_events,
         "burn_rate": burn_rate,
+        "ag_speed": ag_speed,
         "cache_hit_rate": cache_hit_rate,
         "avg_context_per_session": avg_context_per_session,
         "avg_context_per_turn": avg_context_per_turn
