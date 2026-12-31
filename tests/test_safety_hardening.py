@@ -456,6 +456,39 @@ class TestQuotaSafetyAndCircuitBreakers(unittest.TestCase):
         self.assertEqual(wk_eq_val, 90)
         self.assertEqual(app._format_weekly_cap(None)[:2], ("Wk --%", None))
 
+        # HUD pill bucket formatter: Gemini 5h & weekly show % + reset time (no Claude %)
+        q_hud = {
+            "gemini": {
+                "5h": {"remaining": 97, "resetDelta": "4h 37m", "resetLocalTime": "Today, 8:30 PM"},
+                "weekly": {"remaining": 63, "resetDelta": "6d 11h", "resetLocalTime": "Jan 07, 3:00 AM"},
+            },
+            "claude": {"5h": {"remaining": 100}, "weekly": {"remaining": 100, "resetDelta": "--"}},
+        }
+        gem_html, gem_plain, gem_tip, gem_pct, gem_delta = app._format_hud_bucket("G", q_hud, "gemini", "5h")
+        self.assertEqual(gem_pct, 97)
+        self.assertEqual(gem_delta, "4h 37m")
+        self.assertEqual(gem_plain, "97% (4h 37m)")
+        self.assertIn("97%", gem_html)
+        self.assertIn("4h 37m", gem_html)
+        self.assertIn("Today, 8:30 PM", gem_tip)
+
+        wk_html, wk_plain, wk_tip2, wk_pct2, wk_delta2 = app._format_hud_bucket("Wk", q_hud, "gemini", "weekly", healthy_color="#b4b8c0")
+        self.assertEqual(wk_pct2, 63)
+        self.assertEqual(wk_delta2, "6d 11h")
+        self.assertEqual(wk_plain, "63% (6d 11h)")
+        self.assertIn("63%", wk_html)
+        self.assertIn("6d 11h", wk_html)
+        self.assertNotIn("100%", wk_html)
+        self.assertIn("Jan 07, 3:00 AM", wk_tip2)
+
+        ready_html, ready_plain, ready_tip, _, ready_delta = app._format_hud_bucket(
+            "G", {"gemini": {"5h": {"remaining": 100, "resetDelta": "Ready"}}}, "gemini", "5h"
+        )
+        self.assertEqual(ready_delta, "Ready")
+        self.assertEqual(ready_plain, "100% (Ready)")
+        self.assertIn("Ready", ready_html)
+        self.assertEqual(ready_tip, "Gemini 5h: 100% — Ready")
+
         # Occlusion checks: another window on primary monitor must NOT occlude pill on left monitor
         pill_rect = (-1072, 1477, -852, 1497)
         self.assertFalse(app._is_rect_occluded(pill_rect, [(0, 0, 2560, 1400)]))

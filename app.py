@@ -25,6 +25,7 @@ if sys.platform == 'win32':
 import gc
 import gzip
 import hashlib
+import html
 import json
 import queue
 import time
@@ -79,6 +80,7 @@ from switcher import (
     ACTIVE_POST_TURN_MIN_INTERVAL,
     RAPID_SWITCH_WINDOW_SEC,
     find_agy_exe,
+    parse_reset_delta,
     save_quota_disk_cache,
     get_saved_accounts,
     get_active_email,
@@ -2293,6 +2295,66 @@ def _format_weekly_cap(quota):
     return ("Wk %d%%" % val, val, tip)
 
 
+def _extract_quota_reset(quota, group_key, bucket_key="5h"):
+    """Return (delta_str, local_target_str) for a quota group/bucket using live local clock math."""
+    bucket = ((quota or {}).get(group_key) or {}).get(bucket_key) or {}
+    if not isinstance(bucket, dict):
+        return ("", "")
+    reset_time = str(bucket.get("resetTime") or "").strip()
+    if reset_time:
+        delta, local_target = parse_reset_delta(reset_time)
+        if delta:
+            return (delta, local_target)
+    delta = str(bucket.get("resetDelta") or "").strip()
+    if delta == "--":
+        delta = ""
+    local_target = str(bucket.get("resetLocalTime") or "").strip()
+    return (delta, local_target)
+
+
+def _quota_pct_color(pct, healthy_color="#d4d4d8"):
+    if pct is None:
+        return "#8e929b"
+    if pct >= 50:
+        return healthy_color
+    if pct >= 20:
+        return "#d9a043"
+    return "#e55333"
+
+
+def _format_hud_bucket(prefix, quota, group_key, bucket_key="5h", healthy_color="#d4d4d8", stale_suffix=""):
+    """Format one compact HUD pill label showing remaining % and reset countdown."""
+    pct = _extract_quota_pct(quota, group_key, bucket_key=bucket_key)
+    delta, local_target = _extract_quota_reset(quota, group_key, bucket_key=bucket_key)
+    pct_str = ("%d%%%s" % (pct, stale_suffix)) if pct is not None else "--%"
+    pct_color = _quota_pct_color(pct, healthy_color)
+    if delta:
+        rich = (
+            "<span style='color:#7c8089;'>%s</span> "
+            "<span style='color:%s;'>%s</span> "
+            "<span style='color:#71717a; font-size:9px;'>\u00b7 %s</span>"
+            % (prefix, pct_color, pct_str, html.escape(delta))
+        )
+        plain = "%s (%s)" % (pct_str, delta)
+    else:
+        rich = (
+            "<span style='color:#7c8089;'>%s</span> "
+            "<span style='color:%s;'>%s</span>"
+            % (prefix, pct_color, pct_str)
+        )
+        plain = pct_str
+    label_name = "Gemini 5h" if bucket_key == "5h" else "Gemini weekly"
+    if delta == "Ready":
+        tip = "%s: %s — Ready" % (label_name, pct_str)
+    elif delta and local_target:
+        tip = "%s: %s — resets in %s (%s)" % (label_name, pct_str, delta, local_target)
+    elif delta:
+        tip = "%s: %s — resets in %s" % (label_name, pct_str, delta)
+    else:
+        tip = "%s: %s" % (label_name, pct_str)
+    return (rich, plain, tip, pct, delta)
+
+
 def _is_rect_occluded(pill_rect, occluders):
     """Return True if any higher-Z window rectangle overlaps pill_rect."""
     pl, pt, pr, pb = pill_rect
@@ -2786,9 +2848,6 @@ def _run_daemon_inner():
             self.gemini_lbl = QLabel("G --%")
             self.gemini_lbl.setObjectName("hudMetric")
             self.gemini_lbl.setTextFormat(Qt.RichText)
-            self.claude_lbl = QLabel("C --%")
-            self.claude_lbl.setObjectName("hudMetric")
-            self.claude_lbl.setTextFormat(Qt.RichText)
             self.safe_lbl = QLabel("Local Safe Mode")
             self.safe_lbl.setObjectName("hudSafe")
             self.safe_lbl.setVisible(False)
@@ -2797,7 +2856,6 @@ def _run_daemon_inner():
             self.weekly_lbl.setTextFormat(Qt.RichText)
 
             bot_row.addWidget(self.gemini_lbl)
-            bot_row.addWidget(self.claude_lbl)
             bot_row.addWidget(self.safe_lbl)
             bot_row.addStretch(1)
             bot_row.addWidget(self.weekly_lbl)
@@ -3253,13 +3311,7 @@ def _run_daemon_inner():
 
         @staticmethod
         def _pct_color(pct, healthy_color="#d4d4d8"):
-            if pct is None:
-                return "#8e929b"
-            if pct >= 50:
-                return healthy_color
-            if pct >= 20:
-                return "#d9a043"
-            return "#e55333"
+            return _quota_pct_color(pct, healthy_color)
 
         def refresh(self):
             """Refresh live labels + visibility from local caches only. Returns tooltip text."""
@@ -3289,32 +3341,22 @@ def _run_daemon_inner():
                 self.account_lbl.setToolTip(active or "")
 
             quota = quotas.get(active) if isinstance(quotas, dict) and active else None
-            gem_val = self._pct(quota, "gemini", "5h")
-            cla_val = self._pct(quota, "claude", "5h")
             stale_err = str(quota.get("refresh_error") or "").strip() if isinstance(quota, dict) else ""
             stale_suffix = "?" if stale_err else ""
-            gem = ("%d%%%s" % (gem_val, stale_suffix)) if gem_val is not None else "--%"
-            cla = ("%d%%%s" % (cla_val, stale_suffix)) if cla_val is not None else "--%"
-            wk_text, wk_val, wk_tip = _format_weekly_cap(quota)
-            wk_nums = wk_text[3:] if wk_text.startswith("Wk ") else wk_text
+            gem_html, gem_plain, gem_tip, _gem_val, _gem_delta = _format_hud_bucket(
+                "G", quota, "gemini", "5h", healthy_color="#d4d4d8", stale_suffix=stale_suffix
+            )
+            wk_html, wk_plain, wk_tip, _wk_val, _wk_delta = _format_hud_bucket(
+                "Wk", quota, "gemini", "weekly", healthy_color="#b4b8c0", stale_suffix=stale_suffix
+            )
 
             show_quota = (mode != "off")
             self.gemini_lbl.setVisible(show_quota)
-            self.claude_lbl.setVisible(show_quota)
             self.weekly_lbl.setVisible(show_quota)
             self.safe_lbl.setVisible(not show_quota)
-            self.gemini_lbl.setText(
-                "<span style='color:#7c8089;'>G</span> <span style='color:%s;'>%s</span>"
-                % (self._pct_color(gem_val, "#d4d4d8"), gem)
-            )
-            self.claude_lbl.setText(
-                "<span style='color:#7c8089;'>C</span> <span style='color:%s;'>%s</span>"
-                % (self._pct_color(cla_val, "#d4d4d8"), cla)
-            )
-            self.weekly_lbl.setText(
-                "<span style='color:#7c8089;'>Wk</span> <span style='color:%s;'>%s</span>"
-                % (self._pct_color(wk_val, "#b4b8c0"), wk_nums)
-            )
+            self.gemini_lbl.setText(gem_html)
+            self.gemini_lbl.setToolTip(gem_tip)
+            self.weekly_lbl.setText(wk_html)
             self.weekly_lbl.setToolTip(wk_tip)
             self.adjustSize()
 
@@ -3342,15 +3384,13 @@ def _run_daemon_inner():
             return (
                 "Antigravity Control Center\n"
                 "Active: %s\n"
-                "Gemini: %s\n"
-                "Claude: %s\n"
-                "%s\n"
+                "Gemini 5h: %s\n"
+                "Weekly: %s\n"
                 "Quota mode: %s%s"
             ) % (
                 ("Local Mode" if mode == "off" else (active or "None")),
-                (gem or "--"),
-                (cla or "--"),
-                wk_text,
+                gem_plain,
+                wk_plain,
                 mode,
                 updated_note,
             )
