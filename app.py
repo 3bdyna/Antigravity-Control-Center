@@ -79,6 +79,8 @@ if _IS_UI_SUBPROCESS:
         "antigravity-switcher",
     )
     APP_VERSION = ""
+    GITHUB_REPO = ""
+    is_frozen = lambda: bool(getattr(sys, "frozen", False))
     _token_tracker_mod = None
     _ORIG_GET_TOKEN_SUMMARY = None
     opencode_tracker = None
@@ -2779,8 +2781,9 @@ def _run_daemon_inner():
         except Exception:
             pass
 
-        # Pre-warm OpenCode local Go summary off the HTTP thread so the first
-        # /api/status request returns in <25ms even with a large opencode.db.
+        # Delay heavy OpenCode local scan slightly so daemon tray/HUD + initial /api/status
+        # never contend for the GIL right at boot, while still warming well before first open.
+        time.sleep(1.5)
         try:
             if _opencode_enabled():
                 _opencode_go_usage(force_refresh=False, allow_network=False, allow_cold_local_scan=True)
