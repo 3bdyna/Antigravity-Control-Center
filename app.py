@@ -69,75 +69,90 @@ if __name__ == "__main__" and os.name == "nt" and not any(
     except Exception:
         pass
 
-# Local modules
-from switcher import (
-    _QUOTA_LOCK,
-    _QUOTA_CACHE,
-    _QUOTA_CACHE_TIME,
-    CACHE_TTL,
-    ACTIVE_CACHE_TTL,
-    ACTIVE_IDLE_TTL,
-    ACTIVE_POST_TURN_MIN_INTERVAL,
-    RAPID_SWITCH_WINDOW_SEC,
-    find_agy_exe,
-    parse_reset_delta,
-    save_quota_disk_cache,
-    get_saved_accounts,
-    get_active_email,
-    save_active_credential,
-    switch_to_account,
-    sign_out_antigravity,
-    fetch_active_quota,
-    fetch_single_account_quota,
-    fetch_quota_summary,
-    get_cached_quotas,
-    get_account_meta_info,
-    load_account_meta,
-    update_account_meta,
-    get_account_dir,
-    atomic_write_text,
-    build_neutral_account_statuses,
-    get_last_switch_info,
-    detect_legacy_asar_patch,
-    clear_session_cache,
-    ensure_dirs,
-    restart_antigravity,
-    is_antigravity_updater_running,
-    LOG_FILE,
-    ACCOUNTS_DIR,
-    SWITCHER_DIR,
-    ACTIVE_FILE,
-)
-import token_tracker as _token_tracker_mod
-from token_tracker import (
-    BackgroundTokenWatcher,
-    get_token_summary,
-    get_all_events,
-    get_db_connection,
-    init_db,
-    get_daily_heatmap,
-    get_hourly_productivity,
-    get_recent_sessions,
-    get_session_turns,
-    get_context_stats,
-    backup_sqlite_db,
-    generate_executive_html_report,
-    get_context_mode_stats,
-    get_agy_fast_stats,
-    is_ai_generating
-)
-_ORIG_GET_TOKEN_SUMMARY = get_token_summary
-from ui_html import load_static_bytes
-from version import APP_VERSION, GITHUB_REPO, is_frozen, updates_dir, cleanup_old_installers
-import updater
+# Skip heavy daemon-only modules when running the lightweight --ui WebEngine subprocess.
+_IS_UI_SUBPROCESS = (__name__ == "__main__" and "--ui" in sys.argv[1:])
 
-# OpenCode / DeepSeek telemetry bridge (optional module, never mandatory).
-try:
-    import opencode_tracker
-    OPENCODE_TRACKER_AVAILABLE = True
-except Exception:  # pragma: no cover - absence must never break Antigravity features
+if _IS_UI_SUBPROCESS:
+    SWITCHER_DIR = os.path.join(
+        os.environ.get("USERPROFILE", os.path.expanduser("~")),
+        ".gemini",
+        "antigravity-switcher",
+    )
+    APP_VERSION = ""
+    _token_tracker_mod = None
+    _ORIG_GET_TOKEN_SUMMARY = None
     opencode_tracker = None
     OPENCODE_TRACKER_AVAILABLE = False
+else:
+    # Local modules
+    from switcher import (
+        _QUOTA_LOCK,
+        _QUOTA_CACHE,
+        _QUOTA_CACHE_TIME,
+        CACHE_TTL,
+        ACTIVE_CACHE_TTL,
+        ACTIVE_IDLE_TTL,
+        ACTIVE_POST_TURN_MIN_INTERVAL,
+        RAPID_SWITCH_WINDOW_SEC,
+        find_agy_exe,
+        parse_reset_delta,
+        save_quota_disk_cache,
+        get_saved_accounts,
+        get_active_email,
+        save_active_credential,
+        switch_to_account,
+        sign_out_antigravity,
+        fetch_active_quota,
+        fetch_single_account_quota,
+        fetch_quota_summary,
+        get_cached_quotas,
+        get_account_meta_info,
+        load_account_meta,
+        update_account_meta,
+        get_account_dir,
+        atomic_write_text,
+        build_neutral_account_statuses,
+        get_last_switch_info,
+        detect_legacy_asar_patch,
+        clear_session_cache,
+        ensure_dirs,
+        restart_antigravity,
+        is_antigravity_updater_running,
+        LOG_FILE,
+        ACCOUNTS_DIR,
+        SWITCHER_DIR,
+        ACTIVE_FILE,
+    )
+    import token_tracker as _token_tracker_mod
+    from token_tracker import (
+        BackgroundTokenWatcher,
+        get_token_summary,
+        get_all_events,
+        get_db_connection,
+        init_db,
+        get_daily_heatmap,
+        get_hourly_productivity,
+        get_recent_sessions,
+        get_session_turns,
+        get_context_stats,
+        backup_sqlite_db,
+        generate_executive_html_report,
+        get_context_mode_stats,
+        get_agy_fast_stats,
+        is_ai_generating
+    )
+    _ORIG_GET_TOKEN_SUMMARY = get_token_summary
+    from ui_html import load_static_bytes
+    from version import APP_VERSION, GITHUB_REPO, is_frozen, updates_dir, cleanup_old_installers
+    import updater
+
+    # OpenCode / DeepSeek telemetry bridge (optional module, never mandatory).
+    try:
+        import opencode_tracker
+        OPENCODE_TRACKER_AVAILABLE = True
+    except Exception:  # pragma: no cover - absence must never break Antigravity features
+        opencode_tracker = None
+        OPENCODE_TRACKER_AVAILABLE = False
 
 
 def _opencode_status(enabled=True):
@@ -168,12 +183,19 @@ def _opencode_enabled():
     return bool(get_setting("enable_opencode_tracking", True)) and opencode_tracker is not None
 
 
-def _opencode_go_usage(force_refresh=False, allow_network=True):
+def _opencode_go_usage(force_refresh=False, allow_network=True, allow_cold_local_scan=True):
     """Safe OpenCode Go usage accessor; never raises into the HTTP thread."""
     enabled = bool(get_setting("enable_opencode_tracking", True))
     if opencode_tracker is None:
         return {"available": False, "detected": False, "enabled": False}
     try:
+        return opencode_tracker.get_opencode_go_usage(
+            force_refresh=force_refresh,
+            allow_network=allow_network,
+            enabled=enabled,
+            allow_cold_local_scan=allow_cold_local_scan,
+        )
+    except TypeError:
         return opencode_tracker.get_opencode_go_usage(
             force_refresh=force_refresh,
             allow_network=allow_network,
@@ -1619,7 +1641,7 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
             pass
 
         oc_enabled = get_setting("enable_opencode_tracking", True)
-        oc_go = _opencode_go_usage(force_refresh=False, allow_network=False)
+        oc_go = _opencode_go_usage(force_refresh=False, allow_network=False, allow_cold_local_scan=False)
         payload = {
             "active": active,
             "accounts": accounts,
@@ -1640,16 +1662,22 @@ class LocalApiHandler(http.server.BaseHTTPRequestHandler):
         LocalApiHandler.cached_status = payload
         LocalApiHandler.last_status_fetch = now
 
-        if (oc_go.get("available") and oc_go.get("has_credentials")
-                and (force_refresh or oc_go.get("loading") or oc_go.get("needs_refresh")
-                     or oc_go.get("stale"))
-                and not _OC_USAGE_REFRESHING):
+        _needs_cred_refresh = bool(
+            oc_go.get("has_credentials")
+            and (force_refresh or oc_go.get("loading") or oc_go.get("needs_refresh") or oc_go.get("stale"))
+        )
+        _needs_local_warm = bool(oc_go.get("local_loading"))
+        if oc_go.get("available") and (_needs_cred_refresh or _needs_local_warm) and not _OC_USAGE_REFRESHING:
             _OC_USAGE_REFRESHING = True
 
-            def _bg_go_usage():
+            def _bg_go_usage(do_net=_needs_cred_refresh):
                 global _OC_USAGE_REFRESHING
                 try:
-                    _opencode_go_usage(force_refresh=True, allow_network=True)
+                    _opencode_go_usage(
+                        force_refresh=bool(do_net),
+                        allow_network=bool(do_net),
+                        allow_cold_local_scan=True,
+                    )
                     LocalApiHandler.cached_status = None
                     broadcast_status_event()
                 finally:
@@ -1678,6 +1706,8 @@ _UI_MUTEX_HANDLE = None
 _UI_LAUNCH_LOCK = threading.Lock()
 _UI_PROC = None
 _UI_LAST_LAUNCH = 0.0
+_UI_STARTED_HIDDEN = False
+_UI_PREWARM_DELAY_MS = 6000
 
 
 def _get_kernel32():
@@ -2498,24 +2528,80 @@ def _spawn_cmd(extra_args):
     return [sys.executable, os.path.abspath(sys.argv[0])] + list(extra_args)
 
 
+def _wait_and_reveal_prewarmed_ui(proc, timeout_sec=5.0):
+    """Wait briefly for an in-flight --ui --hidden process to create its HWND, then reveal it."""
+    deadline = time.time() + max(0.5, float(timeout_sec))
+    while time.time() < deadline:
+        hwnd = _find_ui_hwnd()
+        if hwnd:
+            force_bring_to_front(hwnd)
+            return True
+        if proc is not None and proc.poll() is not None:
+            return False
+        time.sleep(0.025)
+    return False
+
+
+def prewarm_ui_hidden():
+    """Quietly pre-spawns --ui --hidden in the background so the very first Open click is instant."""
+    global _UI_PROC, _UI_LAST_LAUNCH, _UI_STARTED_HIDDEN
+    if _find_ui_hwnd():
+        return False
+    with _UI_LAUNCH_LOCK:
+        if _find_ui_hwnd():
+            return False
+        if _UI_PROC is not None and _UI_PROC.poll() is None:
+            return False
+        try:
+            cmd = _spawn_cmd(["--ui", "--hidden"])
+            proc = subprocess.Popen(cmd, close_fds=True)
+            _UI_PROC = proc
+            _UI_LAST_LAUNCH = time.time()
+            _UI_STARTED_HIDDEN = True
+
+            def _watch_prewarm_exit(p):
+                try:
+                    p.wait()
+                except Exception:
+                    pass
+                time.sleep(0.3)
+                _trim_working_set()
+                _schedule_idle_memory_reclaim()
+
+            threading.Thread(target=_watch_prewarm_exit, args=(proc,), daemon=True).start()
+            return True
+        except Exception as e:
+            log_msg(f"[Daemon] Failed to prewarm --ui --hidden: {e}")
+            return False
+
+
 def open_or_restore_ui():
     """Focuses existing --ui window (<20ms) or spawns an on-demand --ui subprocess immediately."""
-    global _UI_PROC, _UI_LAST_LAUNCH
+    global _UI_PROC, _UI_LAST_LAUNCH, _UI_STARTED_HIDDEN
 
     hwnd = _find_ui_hwnd()
     if hwnd:
+        _UI_STARTED_HIDDEN = False
         force_bring_to_front(hwnd)
         return True
 
     with _UI_LAUNCH_LOCK:
         hwnd = _find_ui_hwnd()
         if hwnd:
+            _UI_STARTED_HIDDEN = False
             force_bring_to_front(hwnd)
             return True
 
         now = time.time()
         if _UI_PROC is not None and _UI_PROC.poll() is None:
             if (now - _UI_LAST_LAUNCH) < 8.0:
+                if _UI_STARTED_HIDDEN:
+                    _UI_STARTED_HIDDEN = False
+                    threading.Thread(
+                        target=_wait_and_reveal_prewarmed_ui,
+                        args=(_UI_PROC,),
+                        daemon=True,
+                    ).start()
                 return True
             try:
                 _UI_PROC.terminate()
@@ -2534,6 +2620,7 @@ def open_or_restore_ui():
                     pass
             _UI_PROC = proc
             _UI_LAST_LAUNCH = now
+            _UI_STARTED_HIDDEN = False
 
             def _watch_ui_exit(p):
                 try:
@@ -2689,6 +2776,14 @@ def _run_daemon_inner():
 
         try:
             cleanup_old_installers()
+        except Exception:
+            pass
+
+        # Pre-warm OpenCode local Go summary off the HTTP thread so the first
+        # /api/status request returns in <25ms even with a large opencode.db.
+        try:
+            if _opencode_enabled():
+                _opencode_go_usage(force_refresh=False, allow_network=False, allow_cold_local_scan=True)
         except Exception:
             pass
 
@@ -3624,6 +3719,7 @@ def _run_daemon_inner():
     TRAY_ICON.activated.connect(on_tray_activated)
 
     QTimer.singleShot(3000, _trim_working_set)
+    QTimer.singleShot(_UI_PREWARM_DELAY_MS, prewarm_ui_hidden)
 
     log_msg("[Daemon] Entering lightweight tray app.exec_() (Chromium-free, no IDE patching)...")
     exit_code = app.exec_()
@@ -3633,26 +3729,28 @@ def _run_daemon_inner():
     sys.exit(exit_code)
 
 
-def run_ui():
+def run_ui(start_hidden=False):
     """
     On-demand frameless WebEngine window (--ui).
-    Uses low-memory Chromium flags and exits completely on close so 100% of Chromium RAM is freed.
+    Uses low-memory Chromium flags and can pre-warm hidden & frozen for instant first open.
     """
     try:
-        _run_ui_inner()
+        _run_ui_inner(start_hidden=start_hidden)
     except Exception:
         with open(os.path.join(SWITCHER_DIR, "app_crash.log"), "a", encoding="utf-8") as f:
             f.write(f"\n--- UI CRASH AT {datetime.now()} ---\n{traceback.format_exc()}\n")
 
 
-def _run_ui_inner():
+def _run_ui_inner(start_hidden=False):
     if not acquire_ui_mutex():
-        hwnd = _find_ui_hwnd()
-        if hwnd:
-            force_bring_to_front(hwnd)
+        if not start_hidden:
+            hwnd = _find_ui_hwnd()
+            if hwnd:
+                force_bring_to_front(hwnd)
         sys.exit(0)
 
     flags = [
+        "--no-proxy-server",
         "--in-process-gpu",
         "--disable-gpu",
         "--disable-gpu-compositing",
@@ -3742,10 +3840,10 @@ def _run_ui_inner():
         sig_close = pyqtSignal()
         sig_quit = pyqtSignal()
 
-        def __init__(self, app_icon):
+        def __init__(self, app_icon, start_hidden=False):
             super().__init__()
             self._revealed = False
-            self._hidden_to_tray = False
+            self._hidden_to_tray = bool(start_hidden)
             self._hide_freeze_timer = None
             self._active_downloads = []
             self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
@@ -3822,10 +3920,56 @@ def _run_ui_inner():
             except Exception:
                 pass
 
-            # Reveal immediately on the next event-loop tick (dark background prevents flash)
-            QTimer.singleShot(0, self.reveal_window)
+            # Reveal immediately on the next event-loop tick unless pre-warming hidden
+            if not self._hidden_to_tray:
+                QTimer.singleShot(0, self.reveal_window)
+
+        def _schedule_hidden_freeze(self, delay_ms=180):
+            try:
+                if self._hide_freeze_timer is not None:
+                    self._hide_freeze_timer.stop()
+                    self._hide_freeze_timer = None
+            except Exception:
+                pass
+            try:
+                self._mem_trim_timer.stop()
+            except Exception:
+                pass
+            try:
+                self.web_page.runJavaScript("window.__accOnHidden && window.__accOnHidden()")
+            except Exception:
+                pass
+
+            def _freeze_and_trim():
+                self._hide_freeze_timer = None
+                if not self._hidden_to_tray:
+                    return
+                try:
+                    if hasattr(QWebEnginePage, "LifecycleState"):
+                        self.web_page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+                except Exception:
+                    pass
+                try:
+                    self.web_page.profile().clearHttpCache()
+                except Exception:
+                    pass
+                try:
+                    gc.collect()
+                except Exception:
+                    pass
+                _trim_process_tree_working_set()
+
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(_freeze_and_trim)
+            self._hide_freeze_timer = t
+            t.start(max(0, int(delay_ms)))
 
         def _on_page_loaded(self, _ok):
+            if self._hidden_to_tray:
+                # Let initial DOM hydration settle briefly, then freeze & trim RAM to ~18 MB.
+                self._schedule_hidden_freeze(delay_ms=400)
+                return
             self.reveal_window()
             QTimer.singleShot(1500, _trim_process_tree_working_set)
 
@@ -3941,46 +4085,8 @@ def _run_ui_inner():
             if self._hidden_to_tray:
                 return
             self._hidden_to_tray = True
-            try:
-                if self._hide_freeze_timer is not None:
-                    self._hide_freeze_timer.stop()
-                    self._hide_freeze_timer = None
-            except Exception:
-                pass
-            try:
-                self._mem_trim_timer.stop()
-            except Exception:
-                pass
-            try:
-                self.web_page.runJavaScript("window.__accOnHidden && window.__accOnHidden()")
-            except Exception:
-                pass
             self.hide()
-
-            def _freeze_and_trim():
-                self._hide_freeze_timer = None
-                if not self._hidden_to_tray:
-                    return
-                try:
-                    if hasattr(QWebEnginePage, "LifecycleState"):
-                        self.web_page.setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
-                except Exception:
-                    pass
-                try:
-                    self.web_page.profile().clearHttpCache()
-                except Exception:
-                    pass
-                try:
-                    gc.collect()
-                except Exception:
-                    pass
-                _trim_process_tree_working_set()
-
-            t = QTimer(self)
-            t.setSingleShot(True)
-            t.timeout.connect(_freeze_and_trim)
-            self._hide_freeze_timer = t
-            t.start(180)
+            self._schedule_hidden_freeze(delay_ms=180)
 
         def _restore_from_tray(self):
             if not self._hidden_to_tray:
@@ -3997,9 +4103,28 @@ def _run_ui_inner():
                     self.web_page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
             except Exception:
                 pass
+            if not self._revealed:
+                self._revealed = True
+                try:
+                    screen = QApplication.primaryScreen()
+                    if screen:
+                        avail = screen.availableGeometry()
+                        geo = self.frameGeometry()
+                        if not avail.intersects(geo):
+                            self.move(
+                                avail.x() + max(0, (avail.width() - self.width()) // 2),
+                                avail.y() + max(0, (avail.height() - self.height()) // 2),
+                            )
+                except Exception:
+                    pass
             self.show()
             self.raise_()
             self.activateWindow()
+            try:
+                hwnd = int(self.winId())
+                force_bring_to_front(hwnd)
+            except Exception:
+                pass
             try:
                 self._mem_trim_timer.start()
             except Exception:
@@ -4047,7 +4172,7 @@ def _run_ui_inner():
     app_icon = QIcon(icon_path) if icon_path else app.style().standardIcon(app.style().SP_ComputerIcon)
     app.setWindowIcon(app_icon)
 
-    win = MainWindow(app_icon)
+    win = MainWindow(app_icon, start_hidden=start_hidden)
     exit_code = app.exec_()
     sys.exit(exit_code)
 
@@ -4079,7 +4204,7 @@ def main():
 
     if "--ui" in args:
         _ensure_daemon_started()
-        run_ui()
+        run_ui(start_hidden=("--hidden" in args))
         return
 
     if any(arg in args for arg in ("--daemon", "--minimized", "--tray", "--hidden")):

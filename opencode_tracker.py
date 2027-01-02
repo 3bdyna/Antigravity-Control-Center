@@ -3290,12 +3290,15 @@ def _compute_local_go_summary(db_path=None, models_path=None):
     }
 
 
-def _build_local_go_summary(db_path=None, models_path=None, force_refresh=False):
+def _build_local_go_summary(db_path=None, models_path=None, force_refresh=False, allow_cold_scan=True):
     """Condense this month's local OpenCode Go analytics into a small dict.
 
     Cached by ``(db_signature, models_mtime, current_month)`` so repeated
     ``/api/status`` polls do not recompute it; the short TTL keeps the
-    time-sensitive active-worker count reasonably fresh.
+    time-sensitive active-worker count reasonably fresh. When
+    ``allow_cold_scan`` is False and no fresh cached entry exists, returns
+    ``None`` immediately so the caller can hydrate asynchronously without
+    blocking the HTTP request thread.
     """
     db_path = db_path or get_opencode_db_path()
     models_path = models_path or get_opencode_models_cache_path()
@@ -3314,6 +3317,8 @@ def _build_local_go_summary(db_path=None, models_path=None, force_refresh=False)
             entry = _LOCAL_GO_CACHE.get(cache_key)
             if entry is not None and (now_ts - entry[0]) < _LOCAL_GO_TTL_SEC:
                 return dict(entry[1])
+        if not allow_cold_scan:
+            return None
     payload = _compute_local_go_summary(db_path, models_path)
     with _LOCK:
         _cache_store(_LOCAL_GO_CACHE, cache_key, (now_ts, payload))
@@ -3356,7 +3361,7 @@ def _go_usage_base_payload(credential, local, console_url, **overrides):
 
 def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
                           models_path=None, enabled=True, allow_network=True,
-                          timeout=6, usage_url=None):
+                          timeout=6, usage_url=None, allow_cold_local_scan=True):
     """Return live OpenCode Go quota windows plus local month-to-date usage.
 
     Strictly read-only.  When ``enabled`` is False no SQLite connection is
@@ -3393,8 +3398,14 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
     cache_age = now_ts - cached_at
 
     local = _build_local_go_summary(
-        db_path=db_path, models_path=models_path, force_refresh=force_refresh
+        db_path=db_path,
+        models_path=models_path,
+        force_refresh=force_refresh,
+        allow_cold_scan=(allow_network or allow_cold_local_scan),
     )
+    local_loading = (local is None)
+    if local is None:
+        local = {}
 
     def _remember(payload):
         with _GO_USAGE_LOCK:
@@ -3429,7 +3440,11 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
     if not allow_network:
         if cached is not None:
             result = dict(cached)
-            result["local"] = local
+            if local:
+                result["local"] = local
+            if local_loading:
+                result["local_loading"] = True
+                result["needs_refresh"] = True
             if cache_age >= _GO_USAGE_TTL_SEC:
                 result["stale"] = True
                 result["needs_refresh"] = bool(token) and not result.get("auth_error")
@@ -3438,8 +3453,9 @@ def get_opencode_go_usage(force_refresh=False, db_path=None, auth_path=None,
             credential,
             local,
             console_url,
-            loading=bool(token),
-            needs_refresh=bool(token),
+            loading=bool(token) or local_loading,
+            needs_refresh=bool(token) or local_loading,
+            local_loading=local_loading,
         )
 
     if not token:

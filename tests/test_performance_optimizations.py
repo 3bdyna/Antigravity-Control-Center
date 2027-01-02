@@ -270,6 +270,90 @@ class PerformanceOptimizationsTest(unittest.TestCase):
                 self.assertAlmostEqual(year_sp["decode_tok_s"], 140.0, places=1)
                 token_tracker.evict_caches()
 
+    def test_opencode_go_usage_non_blocking_cold_local_scan(self):
+        """allow_cold_local_scan=False must skip cold SQLite/models scans and mark local_loading."""
+        import opencode_tracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_db = os.path.join(tmp, "opencode.db")
+            with open(fake_db, "wb") as f:
+                f.write(b"")
+            fake_auth = os.path.join(tmp, "auth.json")
+            fake_models = os.path.join(tmp, "models.json")
+            opencode_tracker._LOCAL_GO_CACHE.clear()
+            opencode_tracker._GO_USAGE_CACHE.clear()
+            opencode_tracker._GO_USAGE_CACHE_AT.clear()
+
+            with mock.patch.object(opencode_tracker, "_read_opencode_go_credential", return_value={"token": ""}), \
+                 mock.patch.object(opencode_tracker, "_compute_local_go_summary", return_value={"active_workers": 2}) as mock_scan:
+                cold = opencode_tracker.get_opencode_go_usage(
+                    force_refresh=False,
+                    db_path=fake_db,
+                    auth_path=fake_auth,
+                    models_path=fake_models,
+                    enabled=True,
+                    allow_network=False,
+                    allow_cold_local_scan=False,
+                )
+                self.assertEqual(mock_scan.call_count, 0)
+                self.assertTrue(cold["local_loading"])
+                self.assertTrue(cold["loading"])
+                self.assertEqual(cold["local"], {})
+
+                warm_build = opencode_tracker.get_opencode_go_usage(
+                    force_refresh=False,
+                    db_path=fake_db,
+                    auth_path=fake_auth,
+                    models_path=fake_models,
+                    enabled=True,
+                    allow_network=False,
+                    allow_cold_local_scan=True,
+                )
+                self.assertEqual(mock_scan.call_count, 1)
+                self.assertFalse(warm_build.get("local_loading", False))
+                self.assertEqual(warm_build["local"]["active_workers"], 2)
+
+                fast_hit = opencode_tracker.get_opencode_go_usage(
+                    force_refresh=False,
+                    db_path=fake_db,
+                    auth_path=fake_auth,
+                    models_path=fake_models,
+                    enabled=True,
+                    allow_network=False,
+                    allow_cold_local_scan=False,
+                )
+                self.assertEqual(mock_scan.call_count, 1)
+                self.assertFalse(fast_hit.get("local_loading", False))
+                self.assertEqual(fast_hit["local"]["active_workers"], 2)
+
+    def test_first_launch_no_proxy_and_ui_prewarm_guards(self):
+        """UI launch must disable proxy discovery, skip daemon imports on --ui, and support hidden prewarm."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "app.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('"--no-proxy-server"', src)
+        self.assertIn("_IS_UI_SUBPROCESS", src)
+        self.assertIn('["--ui", "--hidden"]', src)
+        self.assertIn("def prewarm_ui_hidden():", src)
+
+        # If UI window already exists, prewarm_ui_hidden must be a no-op
+        with mock.patch.object(app, "_find_ui_hwnd", return_value=12345), \
+             mock.patch.object(app.subprocess, "Popen") as mock_popen:
+            self.assertFalse(app.prewarm_ui_hidden())
+            mock_popen.assert_not_called()
+
+        # If a prewarmed hidden UI process is still booting, open_or_restore_ui must arm reveal waiter
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = None
+        with mock.patch.object(app, "_find_ui_hwnd", return_value=0), \
+             mock.patch.object(app, "_UI_PROC", fake_proc), \
+             mock.patch.object(app, "_UI_LAST_LAUNCH", app.time.time()), \
+             mock.patch.object(app, "_UI_STARTED_HIDDEN", True), \
+             mock.patch.object(app, "_wait_and_reveal_prewarmed_ui") as mock_wait:
+            self.assertTrue(app.open_or_restore_ui())
+            app.time.sleep(0.05)
+            mock_wait.assert_called_once_with(fake_proc)
+
 
 if __name__ == "__main__":
     unittest.main()
