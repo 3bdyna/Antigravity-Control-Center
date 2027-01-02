@@ -554,7 +554,10 @@ class TestV2Analytics(OpenCodeTrackerTestBase):
         self.assertEqual(self.summary("today")["totals"]["total_steps"], 5)
         self.assertEqual(self.summary("7d")["totals"]["total_steps"], 5)
         self.assertEqual(self.summary("month")["totals"]["total_steps"], 5)
-        self.assertEqual(self.summary("year")["totals"]["total_steps"], 6)
+        old_year = datetime.fromtimestamp(old / 1000.0).year
+        now_year = datetime.fromtimestamp(self.now_ms / 1000.0).year
+        expected_year_steps = 6 if old_year == now_year else 5
+        self.assertEqual(self.summary("year")["totals"]["total_steps"], expected_year_steps)
         self.assertEqual(self.summary("all")["totals"]["total_steps"], 6)
 
 
